@@ -18,14 +18,16 @@ class Model:
     bed: tuple       # 가장자리 여유를 뺀 최대 크기 (mm)
     machine_preset: str
     process_preset: str
-    filament_preset: str
+    filament_presets: dict  # AMS 가 알려주는 재질 이름 -> 프리셋. 어느 회사 제품에나 맞는 것을 고른다
 
 
 MODELS = {
     "A2L": Model("Bambu Lab A2L", (320, 310, 320),
-                 "Bambu Lab A2L 0.4 nozzle", "0.20mm Standard @BBL A2L", "Bambu PLA Basic @BBL A2L 0.4 nozzle"),
+                 "Bambu Lab A2L 0.4 nozzle", "0.20mm Standard @BBL A2L",
+                 {"PLA": "Bambu PLA Basic @BBL A2L 0.4 nozzle", "PETG": "Generic PETG @BBL A2L"}),
     "P1S": Model("Bambu Lab P1S", (250, 250, 250),
-                 "Bambu Lab P1S 0.4 nozzle", "0.20mm Standard @BBL X1C", "Bambu PLA Basic @BBL P1S 0.4 nozzle"),
+                 "Bambu Lab P1S 0.4 nozzle", "0.20mm Standard @BBL X1C",
+                 {"PLA": "Bambu PLA Basic @BBL P1S 0.4 nozzle", "PETG": "Generic PETG"}),
 }
 
 
@@ -43,6 +45,10 @@ class Machine:
     @property
     def bed(self):
         return MODELS[self.kind].bed
+
+    @property
+    def materials(self):
+        return tuple(MODELS[self.kind].filament_presets)
 
     @property
     def presets(self):

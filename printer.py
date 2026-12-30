@@ -36,8 +36,7 @@ class Printer:
         self.client.username_pw_set("bblp", code or machine.code)
         self.client.tls_set_context(tls_context(machine))
         self.client.on_connect = self._on_connect
-        self.client.on_subscribe = lambda *_: self.send(
-            {"pushing": {"sequence_id": "1", "command": "pushall", "version": 1, "push_target": 1}})
+        self.client.on_subscribe = lambda *_: self.refresh()
         self.client.on_message = self._on_message
 
     def _on_connect(self, client, _, __, reason, ___):
@@ -55,8 +54,20 @@ class Printer:
             if report.get("command") == "project_file":
                 self.replies.append(report)
             else:
-                self.status.update(report)
+                self.merge(report)
             self.changed.notify_all()
+
+    def merge(self, report):
+        """P1 시리즈는 바뀐 것만 보낸다. ams 의 일부만 왔을 때 이미 아는 스풀 목록을 잃지 않게 한다."""
+        new, old = report.get("ams"), self.status.get("ams", {})
+        self.status.update(report)
+        if isinstance(new, dict):
+            known = {unit["id"]: unit for unit in old.get("ams", [])}
+            units = [{**known.get(unit["id"], {}), **unit} for unit in new["ams"]] if "ams" in new else old.get("ams", [])
+            self.status["ams"] = {**old, **new, "ams": units}
+
+    def refresh(self):
+        return self.send({"pushing": {"sequence_id": "1", "command": "pushall", "version": 1, "push_target": 1}})
 
     def send(self, payload, qos=0):
         return self.client.publish(f"device/{self.machine.serial}/request", json.dumps(payload), qos=qos)

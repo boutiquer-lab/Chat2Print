@@ -41,6 +41,23 @@ class PrintCommandTest(unittest.TestCase):
             print("거부:", caught.exception)
 
 
+class PartialReportTest(unittest.TestCase):
+    def test_spools_survive_partial_reports(self):
+        """P1 시리즈가 출력 중에 ams 의 일부만 보내도 스풀 목록이 남는다."""
+        link = printer.Printer.__new__(printer.Printer)
+        link.status = {}
+        link.merge(copy.deepcopy(READY))
+        link.merge({"mc_percent": 5})
+        link.merge({"ams": {"tray_now": "2"}})
+        link.merge({"ams": {"ams": [{"id": "0", "humidity": "4"}]}})
+        self.assertEqual(link.status["ams"]["ams"][0]["tray"], READY["ams"]["ams"][0]["tray"])
+        self.assertEqual((link.status["ams"]["tray_now"], link.status["ams"]["ams"][0]["humidity"], link.status["mc_percent"]), ("2", "4", 5))
+        link.merge({"ams": {"ams": [{"id": "0", "tray": [{"id": "0"}]}]}})  # 스풀을 빼면 새 목록을 따른다
+        self.assertEqual(link.status["ams"]["ams"][0]["tray"], [{"id": "0"}])
+        link.merge({"ams": {"ams": []}})
+        self.assertEqual(link.status["ams"]["ams"], [])
+
+
 class SharedConnectionTest(unittest.TestCase):
     def setUp(self):
         self.machine = MACHINES["P1S"]

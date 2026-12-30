@@ -18,6 +18,7 @@ from machines import MACHINES
 
 ACTIVE = ("PREPARE", "SLICING", "RUNNING", "PAUSE")
 RETRY_SECONDS = 15
+REFRESH_SECONDS = 600  # 전체 상태를 다시 받는 간격. P1 시리즈는 너무 자주 물으면 느려진다.
 log = logging.getLogger("chat2print")
 statuses, problems, events = {}, {}, deque(maxlen=20)
 numbers = itertools.count(time.time_ns() // 1_000_000)  # 서비스를 다시 켜도 번호가 커지게 한다
@@ -68,6 +69,7 @@ def watch(machine):
             with printer.Printer(machine) as link:
                 statuses[machine.name], problems[machine.name] = link.status, None
                 printer.shared[machine.name] = link
+                asked = time.monotonic()
                 while not link.error and machine.ip == address and MACHINES.get(machine.name) is machine:
                     now = link.status["gcode_state"]
                     if now != before:
@@ -77,6 +79,9 @@ def watch(machine):
                         before = now
                         saved.write_text(now, encoding="ascii")
                     link.wait(lambda: link.status["gcode_state"] != before, 10)
+                    if time.monotonic() - asked > REFRESH_SECONDS:
+                        asked = time.monotonic()
+                        link.refresh()
                     if not link.client.is_connected():
                         raise ConnectionError("프린터 연결이 끊겼습니다")
         except Exception as error:  # 프린터가 꺼져 있는 것은 흔한 일이므로 계속 기다린다

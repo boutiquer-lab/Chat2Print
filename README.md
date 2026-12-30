@@ -17,7 +17,7 @@ Describe an object in **Claude** or **ChatGPT**, check it in 3D inside the chat,
 
 ## What you need
 - A Windows 10 or 11 PC that stays on, on the same network as the printer
-- A **Bambu Lab P1S or A2L** with an AMS, a 0.4 mm nozzle and PLA. Other models are not supported yet.
+- A **Bambu Lab P1S or A2L** with an AMS, a 0.4 mm nozzle, and PLA or PETG. Other models and materials are not supported yet. PETG is new and uses the generic PETG profile from Bambu Studio; it has not been test-printed yet, so start with something small.
 - [Bambu Studio](https://bambulab.com/en/download/studio) and [Tailscale](https://tailscale.com/download), installed and signed in where needed
 - A Claude or ChatGPT plan that allows custom connectors (MCP)
 

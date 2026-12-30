@@ -29,11 +29,13 @@ def resolve(name, presets):
 def prepare(kind):
     """이 기종의 설정을 PC 에 설치된 Bambu Studio 에서 만든다. 프리셋은 저장소에 넣지 않는다."""
     folder, model = config.DATA / "presets" / kind.lower(), MODELS[kind]
-    wanted = ("machine", "process", "filament")
+    wanted = {"machine": ("machine", model.machine_preset), "process": ("process", model.process_preset),
+              **{f"filament-{material}": ("filament", name) for material, name in model.filament_presets.items()}}
     if all((folder / f"{part}.json").exists() for part in wanted):
         return
     if not BBL.exists():
         raise RuntimeError("Bambu Studio 를 찾지 못했습니다. 설치한 뒤 다시 하세요.")
-    ready = {part: resolve(getattr(model, f"{part}_preset"), index(part)) for part in wanted}
+    indexes = {group: index(group) for group in ("machine", "process", "filament")}
+    ready = {part: resolve(name, indexes[group]) for part, (group, name) in wanted.items()}
     for part, flat in ready.items():
         config.write_json(folder / f"{part}.json", flat)

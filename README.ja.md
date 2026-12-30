@@ -17,7 +17,7 @@
 
 ## 必要なもの
 - 常に電源を入れておく Windows 10 または 11 の PC (プリンターと同じネットワーク)
-- AMS、0.4mm ノズル、PLA を使う **Bambu Lab P1S または A2L**。ほかの機種にはまだ対応していません。
+- AMS、0.4mm ノズル、PLA または PETG を使う **Bambu Lab P1S または A2L**。ほかの機種と素材にはまだ対応していません。PETG は新しく追加した機能で、Bambu Studio の汎用 PETG 設定を使います。実際の印刷ではまだ試していないため、小さな物から始めてください。
 - [Bambu Studio](https://bambulab.com/en/download/studio) と [Tailscale](https://tailscale.com/download) (Tailscale はログインまで)
 - カスタムコネクター (MCP) を使える Claude または ChatGPT のプラン
 

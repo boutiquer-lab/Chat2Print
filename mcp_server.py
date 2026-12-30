@@ -129,7 +129,8 @@ mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, aut
     revocation_options=RevocationOptions(enabled=True)), instructions="""사용자의 Bambu Lab 프린터로 물건을 만들어 출력한다. 사용자가 쓰는 언어로 답한다.
 순서:
 1. printer_status 로 등록된 프린터의 이름, 상태와 AMS 에 물린 스풀을 확인한다. 사용자가 프린터나 색을 정하지 않았으면
-   지금 물린 스풀을 우리말 색 이름과 남은 양으로 보여주고 고르게 한다. PLA 만 쓸 수 있다.
+   지금 물린 스풀을 우리말 색 이름과 남은 양으로 보여주고 고르게 한다. PLA 와 PETG 를 쓸 수 있고,
+   재질은 고른 슬롯의 스풀을 따라 자동으로 정해진다. 한 물건에 두 재질을 섞을 수 없다. PETG 는 열과 충격에 강해 생활용품에 좋다.
 2. create_model 로 만든다. 여러 색이면 색마다 part 를 나눈다(최대 4색).
 3. 미리보기, 크기, 시간, 무게를 보여주고 출력할지, 베드가 비었는지 묻는다.
    사용자가 3D 파일(STL, 3MF, OBJ)을 갖고 있으면 OpenSCAD 로 다시 그리지 말고 원본을 쓴다:
@@ -186,13 +187,16 @@ def render_part(folder, number, scad):
     return trimesh.load(stl), [line.strip() for line in log.splitlines() if "WARNING" in line]
 
 
-def slot_colors(machine, slots):
-    """슬롯들이 PLA 인지 확인하고 색을 돌려준다."""
+def slot_filaments(machine, slots):
+    """슬롯들의 (재질, 색 목록). 재질은 지원하는 것이고 모두 같아야 한다."""
     loaded = spools(printer.read_status(machine))
-    for slot in slots:
-        if loaded.get(slot, (None,))[0] != "PLA":
-            raise ValueError(f"{machine.name} {slot}번 슬롯은 {loaded.get(slot, (None,))[0] or '비어 있음'}입니다. PLA 만 쓸 수 있습니다.")
-    return [loaded[slot][1] for slot in slots]
+    kinds = [loaded.get(slot, (None,))[0] for slot in slots]
+    for slot, kind in zip(slots, kinds):
+        if kind not in machine.materials:
+            raise ValueError(f"{machine.name} {slot}번 슬롯은 {kind or '비어 있음'}입니다. {', '.join(machine.materials)} 만 쓸 수 있습니다.")
+    if len(set(kinds)) > 1:
+        raise ValueError("PLA 와 PETG 는 서로 잘 붙지 않아 한 물건에 섞을 수 없습니다. 같은 재질의 슬롯만 고르세요.")
+    return kinds[0], [loaded[slot][1] for slot in slots]
 
 
 def new_folder():
@@ -206,15 +210,15 @@ def build(machine, name, parts, supports=False, **quality):
     slots = [part.ams_slot for part in parts]
     if not 1 <= len(parts) <= 4 or len(set(slots)) != len(slots):
         raise ValueError("부품은 1~4개이고 슬롯이 서로 달라야 합니다. 같은 색은 한 부품으로 합치세요.")
-    colors, folder = slot_colors(machine, slots), new_folder()
+    (material, colors), folder = slot_filaments(machine, slots), new_folder()
     with work_lock:
         meshes, warnings = zip(*(render_part(folder, i, p.openscad_code) for i, p in enumerate(parts, 1)))
-        return slice_meshes(machine, name, folder, meshes, slots, colors, changes, sum(warnings, []))
+        return slice_meshes(machine, name, folder, meshes, slots, material, colors, changes, sum(warnings, []))
 
 
 def build_file(machine, name, file_id, slot, scale, rotate, supports=False, **quality):
     """받은 파일의 모양을 바꾸지 않고 한 색으로 슬라이싱한다."""
-    changes, colors = process_changes(supports=supports, **quality), slot_colors(machine, [slot])
+    changes, (material, colors) = process_changes(supports=supports, **quality), slot_filaments(machine, [slot])
     mesh, source = inbox.get(file_id)
     mesh, warnings = importer.place(mesh, scale, rotate), []
     if max(mesh.extents) < 5:
@@ -222,11 +226,11 @@ def build_file(machine, name, file_id, slot, scale, rotate, supports=False, **qu
     if not mesh.is_watertight:
         warnings.append("모델에 뚫린 곳이 있습니다. 슬라이싱은 되었지만 3D 화면에서 빠진 벽이 없는지 확인하세요.")
     with work_lock:
-        return slice_meshes(machine, name, new_folder(), [mesh], [slot], colors, changes, warnings,
+        return slice_meshes(machine, name, new_folder(), [mesh], [slot], material, colors, changes, warnings,
                             source_file=source["file_name"], scale=scale, rotate=list(rotate))
 
 
-def slice_meshes(machine, name, folder, meshes, slots, colors, changes, warnings, **extra):
+def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes, warnings, **extra):
     whole = trimesh.util.concatenate(meshes)
     size = [round(float(v), 1) for v in whole.extents]
     bed = machine.bed if len(meshes) == 1 else (machine.bed[0] - TOWER_ZONE, *machine.bed[1:])
@@ -234,9 +238,9 @@ def slice_meshes(machine, name, folder, meshes, slots, colors, changes, warnings
         raise ValueError(f"{machine.name} 베드보다 큽니다: {size} mm (이 색 수에서 최대 {bed})")
     if len(meshes) == 1:
         meshes[0].export(folder / "model.stl")
-        slice_model(folder / "model.stl", machine, folder, changes, colors)
+        slice_model(folder / "model.stl", machine, folder, changes, colors, material)
     else:
-        slice_multicolor(meshes, machine, folder, colors, changes)
+        slice_multicolor(meshes, machine, folder, colors, changes, material)
     with zipfile.ZipFile(folder / "model.gcode.3mf") as z:
         plate = ET.fromstring(z.read("Metadata/slice_info.config")).find("plate")
         preview = z.read("Metadata/plate_1.png")
@@ -246,7 +250,7 @@ def slice_meshes(machine, name, folder, meshes, slots, colors, changes, warnings
             "minutes": round(float(values["prediction"]) / 60), "grams": float(values["weight"]),
             "ams_slots": slots, "colors": colors, "color_changes": max(swaps - 1, 0), "supports": "enable_support" in changes,
             "layer_height": changes["layer_height"], "infill": changes["sparse_infill_density"], "walls": changes["wall_loops"],
-            "material": "PLA", "separate_pieces_per_part": [int(m.body_count) for m in meshes],
+            "material": material, "separate_pieces_per_part": [int(m.body_count) for m in meshes],
             "watertight": all(m.is_watertight for m in meshes), "warnings": warnings[:10], **extra}
     (folder / "info.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
     return info, preview
@@ -309,7 +313,7 @@ async def create_model(printer_name: PrinterName, name: str, parts: list[Part], 
                        layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
                        infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
                        walls: Annotated[int, Field(ge=1, le=10)] = 2) -> list:
-    """OpenSCAD 로 3D 모델을 만들고 그 프린터(PLA, 0.4mm 노즐)용으로 슬라이싱한다. 출력은 하지 않는다.
+    """OpenSCAD 로 3D 모델을 만들고 그 프린터(0.4mm 노즐)와 고른 슬롯의 재질(PLA 나 PETG)에 맞춰 슬라이싱한다. 출력은 하지 않는다.
     parts 는 색마다 하나씩이다. 한 색이면 1개, 최대 4색이며 각 부품에 AMS 슬롯을 지정한다.
     모든 부품은 같은 좌표계를 쓰고 조립된 위치 그대로 만든다. 색이 맞닿는 곳은 difference() 로 파내어 겹치지 않게 한다.
     한 층에 색이 여럿이면 층마다 필라멘트를 바꾸느라 시간과 버리는 양이 크게 는다. 글자나 무늬는 윗면에
@@ -322,7 +326,7 @@ async def create_model(printer_name: PrinterName, name: str, parts: list[Part], 
     최대 크기는 printer_status 의 max_size_mm 이고, 여러 색이면 가로가 65mm 줄어든다.
     사용자에게는 돌려 볼 수 있는 3D 화면이 자동으로 뜬다.
     결과의 미리보기가 의도와 맞는지 확인하고 틀리면 고쳐서 다시 만든다.
-    그다음 사용자에게 크기, 시간, 무게, 색을 알려주고 출력할지 묻는다."""
+    그다음 사용자에게 크기, 시간, 무게, 재질, 색을 알려주고 출력할지 묻는다."""
     info, preview = await run(partial(build, layer_height=layer_height, infill_percent=infill_percent, walls=walls),
                               await run(pick, printer_name), name, parts, supports)
     return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
@@ -352,7 +356,7 @@ async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_s
                        layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
                        infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
                        walls: Annotated[int, Field(ge=1, le=10)] = 2) -> list:
-    """받아 둔 사용자의 3D 파일을 모양 그대로 한 색(PLA)으로 슬라이싱한다. 출력은 하지 않는다. 다음은 create_model 과 같다.
+    """받아 둔 사용자의 3D 파일을 모양 그대로 한 색(PLA 나 PETG)으로 슬라이싱한다. 출력은 하지 않는다. 다음은 create_model 과 같다.
     파일 안의 색과 슬라이서 설정은 쓰지 않는다. 3MF 에 여러 물체가 있으면 놓인 위치 그대로 모두 출력된다.
     미리보기에서 떠 있거나 넘어질 자세면 rotate_x/y/z(도)로 넓고 평평한 면이 바닥에 오게 하고 다시 부른다.
     45도 넘게 뜬 부분이 있으면 supports=true. scale 은 사용자가 크기를 바꾸라고 했거나 단위가 틀린 것이 확인됐을 때만 바꾼다(인치면 25.4).

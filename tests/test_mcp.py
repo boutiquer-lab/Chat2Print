@@ -187,6 +187,41 @@ class McpTest(unittest.TestCase):
         self.assertEqual((settings["layer_height"], settings["sparse_infill_density"], settings["wall_loops"]), ("0.12", "30%", "3"))
         self.assertGreaterEqual(layers, 29)
 
+    def petg(self, printer_name):
+        """재질이 온도, 필라멘트 종류, 출력 명령까지 이어지고 PLA 설정은 그대로다."""
+        two = copy.deepcopy(READY)
+        two["ams"]["ams"][0]["tray"] = [{"id": str(i), "tray_type": t, "tray_color": c + "FF"} for i, (t, c) in
+                                        enumerate((("PLA", "D02020"), ("PETG", "2040E0"), ("PETG", "FFFFFF")))]
+        self.fakes["read_status"].return_value = two
+        base, top = "cube([20,20,2]);", "translate([5,5,2]) cube([10,10,1]);"
+        for parts, material, slots, nozzle, bed in (([(1, base)], "PLA", [1], 220, (55, 65)), ([(2, base)], "PETG", [2], 255, (70, 70)),
+                                                   ([(3, base), (2, top)], "PETG", [3, 2], 255, (70, 70))):
+            info = self.info(self.make(*parts, printer_name=printer_name))
+            self.assertEqual(info["material"], material)
+            package = mcp_server.MODELS / info["model_id"] / "model.gcode.3mf"
+            with zipfile.ZipFile(package) as z:
+                settings = json.loads(z.read("Metadata/project_settings.config"))
+                code = z.read("Metadata/plate_1.gcode").decode()
+            self.assertEqual(set(settings["filament_type"]), {material})
+            body = code.split("; EXECUTABLE_BLOCK_START")[-1]
+            heats = {int(t) for t in re.findall(r"^\s*M10[49] S(\d+)", body, re.M)}
+            self.assertIn(nozzle, heats, heats)
+            beds = [int(t) for t in re.findall(r"^\s*M1[49]0 S(\d+)", body, re.M) if int(t)]
+            self.assertTrue(beds and bed[0] <= max(beds) <= bed[1], beds)
+            command = printer.print_command(MACHINES[printer_name], package, "x", slots, two)["print"]
+            self.assertEqual(command["ams_mapping"], [slot - 1 for slot in slots])
+            swapped = copy.deepcopy(two)  # 슬라이싱한 뒤 다른 재질로 바꾸면 거부한다
+            swapped["ams"]["ams"][0]["tray"][slots[0] - 1]["tray_type"] = "PETG" if material == "PLA" else "PLA"
+            with self.assertRaises(ValueError):
+                printer.print_command(MACHINES[printer_name], package, "x", slots, swapped)
+        self.assertIn("섞을 수 없습니다", self.make((1, base), (2, top), printer_name=printer_name).content[0].text)
+
+    def test_petg_a2l(self):
+        self.petg("A2L")
+
+    def test_petg_p1s(self):
+        self.petg("P1S")
+
     def test_bad_designs(self):
         for code, reason in (('import("C:/secret.stl");', "쓸 수 없습니다"), ("include <x.scad>", "쓸 수 없습니다"),
                              ("cube([1,2", "syntax error"), ("cube([400,10,10]);", "베드보다 큽니다"), ("x=1;", "OpenSCAD 오류")):
@@ -194,7 +229,11 @@ class McpTest(unittest.TestCase):
                 result = self.make((1, code))
                 self.assertTrue(result.is_error)
                 self.assertIn(reason, result.content[0].text)
-        self.assertIn("PETG", self.make((2, "cube(9);")).content[0].text)
+        odd = copy.deepcopy(READY)
+        odd["ams"]["ams"][0]["tray"][0]["tray_type"] = "PETG-CF"
+        self.fakes["read_status"].return_value = odd
+        self.assertIn("PETG-CF입니다. PLA, PETG 만", self.make((1, "cube(9);")).content[0].text)
+        self.fakes["read_status"].return_value = READY
         self.assertIn("서로 달라야", self.make((1, "cube(9);"), (1, "cube(9);")).content[0].text)
         self.assertTrue(self.call("start_print", model_id="../../x", bed_is_clear=True).is_error)
 

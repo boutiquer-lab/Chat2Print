@@ -45,7 +45,7 @@ def process_changes(layer_height=0.2, infill_percent=15, walls=2, supports=False
     return changes
 
 
-def slice_model(stl, machine, out, changes=None, colors=()):
+def slice_model(stl, machine, out, changes=None, colors=(), material="PLA"):
     """changes 는 process_changes() 결과, colors 는 필라멘트 번호별 색(#RRGGBB)이다."""
     package = out / f"{stl.stem}.gcode.3mf"
     prepare(machine.kind)
@@ -56,9 +56,10 @@ def slice_model(stl, machine, out, changes=None, colors=()):
         data.update(changes)
         process = out / "process.json"
         process.write_text(json.dumps(data), encoding="utf-8")
-    filaments = [str(presets / "filament.json")]
+    filament = presets / f"filament-{material}.json"
+    filaments = [str(filament)]
     if colors:  # 실제 색은 출력할 때 연결하는 AMS 슬롯이 정한다.
-        base, filaments = json.loads((presets / "filament.json").read_text(encoding="utf-8")), []
+        base, filaments = json.loads(filament.read_text(encoding="utf-8")), []
         for number, color in enumerate(colors, 1):
             path = out / f"filament{number}.json"
             path.write_text(json.dumps({**base, "filament_colour": [color], "default_filament_colour": [color]}),
@@ -71,11 +72,11 @@ def slice_model(stl, machine, out, changes=None, colors=()):
     return package
 
 
-def slice_multicolor(meshes, machine, out, colors, changes=None):
+def slice_multicolor(meshes, machine, out, colors, changes=None, material="PLA"):
     """색별 메시를 한 물체로 출력하는 파일을 만든다."""
     sample = out / "settings.stl"  # 작은 상자를 먼저 슬라이싱해 색 수에 맞는 전체 설정을 얻는다
     trimesh.creation.box((20, 20, 1)).export(sample)
-    with zipfile.ZipFile(slice_model(sample, machine, out, changes, colors)) as z:
+    with zipfile.ZipFile(slice_model(sample, machine, out, changes, colors, material)) as z:
         settings = json.loads(z.read("Metadata/project_settings.config"))
     width, depth = (float(v) for v in settings["printable_area"][2].split("x"))
     settings.update(enable_prime_tower="1", wipe_tower_x=["15"], wipe_tower_y=[str(round(depth * 0.6))])

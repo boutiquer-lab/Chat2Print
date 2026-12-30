@@ -17,7 +17,7 @@
 
 ## 준비물
 - 늘 켜 두는 윈도우 10 또는 11 PC (프린터와 같은 네트워크)
-- AMS, 0.4mm 노즐, PLA를 쓰는 **Bambu Lab P1S 또는 A2L**. 다른 기종은 아직 지원하지 않습니다.
+- AMS, 0.4mm 노즐, PLA나 PETG를 쓰는 **Bambu Lab P1S 또는 A2L**. 다른 기종과 재질은 아직 지원하지 않습니다. PETG는 새로 추가한 기능으로 Bambu Studio의 일반 PETG 설정을 씁니다. 아직 실제 출력으로 시험하지 않았으니 작은 물건부터 해보세요.
 - [Bambu Studio](https://bambulab.com/en/download/studio)와 [Tailscale](https://tailscale.com/download) (Tailscale은 로그인까지)
 - 사용자 지정 커넥터(MCP)를 쓸 수 있는 Claude 또는 ChatGPT 요금제
 

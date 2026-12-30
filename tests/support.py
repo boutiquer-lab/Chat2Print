@@ -29,14 +29,8 @@ if cache.exists():
 def presets():
     for kind in ("A2L", "P1S"):
         flatten_presets.prepare(kind)
-    if not cache.exists():
-        temporary = Path(tempfile.mkdtemp(dir=cache.parent))
-        shutil.copytree(folder / "presets", temporary / "p")
-        try:
-            os.replace(temporary / "p", cache)
-        except OSError:
-            pass  # 동시에 도는 다른 시험이 먼저 만들었다
-        shutil.rmtree(temporary, ignore_errors=True)
+    if {f.name for f in cache.rglob("*.json")} != {f.name for f in (folder / "presets").rglob("*.json")}:
+        shutil.copytree(folder / "presets", cache, dirs_exist_ok=True)
 
 
 def token(login):
