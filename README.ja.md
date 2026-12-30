@@ -4,7 +4,10 @@
 
 **Claude** や **ChatGPT** に作りたい物を伝え、チャットの中で 3D で確認して、自分の Bambu Lab プリンターでそのまま印刷できます。
 
-<img src="docs/viewer.png" width="360" alt="チャット内で 3D 表示したスライス結果">
+<p>
+<img src="docs/viewer.png" height="420" alt="チャット内で 3D 表示したスライス結果">
+<img src="docs/settings-ja.png" height="420" alt="2 台のプリンターを登録した設定画面">
+</p>
 
 ## できること
 - スマホや PC の**チャットから作ってすぐ印刷**。AI が OpenSCAD でモデルを作り、自分の PC の Bambu Studio がスライスします。
@@ -37,8 +40,6 @@
 5. チャットで「プリンターの状態を教えて」と聞いてみてください。
 
 更新するには、新しいバージョンを同じフォルダーに上書きして install.bat をもう一度実行します。削除するには uninstall.bat を実行します。
-
-<img src="docs/settings-ja.png" width="560" alt="2 台のプリンターを登録した設定画面">
 
 ## 使う前に
 - **開発者モードにすると、そのプリンターでは Bambu クラウドと Bambu Handy アプリが使えなくなります。** 同じネットワークでアクセスコードを知っている人はプリンターを操作できます。

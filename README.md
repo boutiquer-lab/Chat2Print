@@ -4,7 +4,10 @@
 
 Describe an object in **Claude** or **ChatGPT**, check it in 3D inside the chat, and print it on your own Bambu Lab printer.
 
-<img src="docs/viewer.png" width="360" alt="The sliced model shown in 3D inside the chat">
+<p>
+<img src="docs/viewer.png" height="420" alt="The sliced model shown in 3D inside the chat">
+<img src="docs/settings-en.png" height="420" alt="The settings page with two printers">
+</p>
 
 ## What it does
 - **Make and print from the chat**, on a phone or a computer. The AI writes the model in OpenSCAD; Bambu Studio slices it on your PC.
@@ -37,8 +40,6 @@ Describe an object in **Claude** or **ChatGPT**, check it in 3D inside the chat,
 5. In the chat, ask: *"What is my printer's status?"*
 
 To update, download the new version over the same folder and run install.bat again. To remove it, run uninstall.bat.
-
-<img src="docs/settings-en.png" width="560" alt="The settings page with two printers">
 
 ## Before you use it
 - **Developer Mode turns off Bambu Cloud and the Bambu Handy app** for that printer. Anyone on your network who has the access code can control it.

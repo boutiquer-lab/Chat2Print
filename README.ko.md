@@ -4,7 +4,10 @@
 
 **Claude**나 **ChatGPT**에게 만들고 싶은 물건을 말하고, 채팅 안에서 3D로 확인한 뒤, 내 Bambu Lab 프린터로 바로 출력합니다.
 
-<img src="docs/viewer.png" width="360" alt="채팅 안에서 3D로 보는 슬라이싱 결과">
+<p>
+<img src="docs/viewer.png" height="420" alt="채팅 안에서 3D로 보는 슬라이싱 결과">
+<img src="docs/settings-ko.png" height="420" alt="프린터 두 대가 등록된 설정 화면">
+</p>
 
 ## 할 수 있는 것
 - 휴대폰이나 PC의 **채팅에서 만들고 바로 출력**합니다. AI가 OpenSCAD로 모델을 만들고, 내 PC의 Bambu Studio가 슬라이싱합니다.
@@ -37,8 +40,6 @@
 5. 채팅에서 "프린터 상태 알려줘"라고 해보세요.
 
 업데이트하려면 새 버전을 같은 폴더에 덮어쓰고 install.bat을 다시 실행합니다. 제거하려면 uninstall.bat을 실행합니다.
-
-<img src="docs/settings-ko.png" width="560" alt="프린터 두 대가 등록된 설정 화면">
 
 ## 쓰기 전에 알아두세요
 - **개발자 모드를 켜면 그 프린터에서 Bambu 클라우드와 Bambu Handy 앱을 쓸 수 없습니다.** 같은 네트워크에서 접속 코드를 아는 사람은 프린터를 조종할 수 있습니다.
