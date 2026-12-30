@@ -60,10 +60,10 @@ class Cameras(dict):
 
 cameras = Cameras()
 apps = Apps()
-apps.add_html_resource(LIVE_URI, languages.with_translations(ROOT / "live.html"), title="프린터 실시간 화면")
+apps.add_html_resource(LIVE_URI, languages.with_translations(ROOT / "live.html"), title="Live camera")
 
 
-apps.add_html_resource(MODEL_URI, languages.with_translations(ROOT / "viewer.html"), title="슬라이싱 3D 보기")
+apps.add_html_resource(MODEL_URI, languages.with_translations(ROOT / "viewer.html"), title="3D preview")
 HELP_LABELS = ("프린터 설정", "설정 열기", "주소 복사", "코드 복사", "승인 코드 복사", "연결 끊기", "카메라 보기", "출력 중지", "연결 시험 후 저장", "프린터 추가", "연결 시험 후 추가", "등록 삭제")
 PIECE = 90_000  # 한 번에 보내는 글자 수. 실시간 화면 사진과 비슷한 크기라 대화 앱이 받아 준다.
 
@@ -87,7 +87,7 @@ def view_data(model_id, piece, layer):
     return result
 
 
-@apps.tool(resource_uri=MODEL_URI, title="슬라이싱 3D 보기",
+@apps.tool(resource_uri=MODEL_URI, title="3D preview",
            annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def show_model(model_id: str) -> dict:
     """이미 만든 모델의 슬라이싱 결과를 대화창에 3D 로 다시 띄운다. 사용자가 돌려 보고 층별로 볼 수 있다.
@@ -97,14 +97,14 @@ async def show_model(model_id: str) -> dict:
     return {"model_id": model_id, "name": json.loads((folder / "info.json").read_text(encoding="utf-8"))["name"], "note": "3D 화면을 띄웠다."}
 
 
-@apps.tool(resource_uri=MODEL_URI, visibility=["app"], title="3D 화면 자료",
+@apps.tool(resource_uri=MODEL_URI, visibility=["app"], title="3D preview data",
            annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def model_view_data(model_id: str, piece: Annotated[int, Field(ge=0)] = 0, layer: Annotated[int, Field(ge=0)] | None = None) -> list:
     """3D 화면이 스스로 부르는 기능."""
     return [json.dumps(await run(view_data, model_id, piece, layer), ensure_ascii=False)]
 
 
-@apps.tool(resource_uri=LIVE_URI, title="실시간 화면",
+@apps.tool(resource_uri=LIVE_URI, title="Live camera",
            annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def watch_printer(printer_name: PrinterName) -> dict:
     """대화창에 프린터 카메라의 실시간 화면을 띄운다. 사용자가 실시간, 영상, 지켜보기를 원할 때 쓴다.
@@ -112,7 +112,7 @@ async def watch_printer(printer_name: PrinterName) -> dict:
     return {"printer": printer_name, "note": "실시간 화면을 띄웠다. 사용자가 화면이 안 보인다고 하면 camera_photo 를 쓴다."}
 
 
-@apps.tool(resource_uri=LIVE_URI, visibility=["app"], title="실시간 화면 갱신",
+@apps.tool(resource_uri=LIVE_URI, visibility=["app"], title="Live camera frame",
            annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def live_frame(printer_name: PrinterName, after: int = 0) -> list:
     """실시간 화면이 스스로 부르는 기능."""
@@ -304,7 +304,7 @@ async def run(function, *args):
         raise ToolError(str(error) or type(error).__name__) from error
 
 
-@mcp.tool(title="3D 모델 만들기", meta={"ui": {"resourceUri": MODEL_URI}}, annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+@mcp.tool(title="Create a 3D model", meta={"ui": {"resourceUri": MODEL_URI}}, annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
 async def create_model(printer_name: PrinterName, name: str, parts: list[Part], supports: bool = False,
                        layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
                        infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
@@ -328,7 +328,7 @@ async def create_model(printer_name: PrinterName, name: str, parts: list[Part], 
     return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
 
 
-@mcp.tool(title="파일 올리기 링크", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+@mcp.tool(title="Get an upload link", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
 async def get_upload_link() -> dict:
     """사용자가 가진 3D 파일(STL, 3MF, OBJ)을 원본 그대로 받을 일회용 링크를 만든다. 사용자에게 url 을 누를 수 있는 링크로 주고,
     파일을 올린 뒤 알려달라고 한다. 올렸다고 하면 file_id 로 import_model 을 부른다.
@@ -336,7 +336,7 @@ async def get_upload_link() -> dict:
     return inbox.new_link()
 
 
-@mcp.tool(title="첨부파일 받기", meta={"openai/fileParams": ["file"]},
+@mcp.tool(title="Receive an attached file", meta={"openai/fileParams": ["file"]},
           annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
 async def receive_file(file: AttachedFile) -> dict:
     """ChatGPT 전용: 사용자가 대화에 첨부한 3D 파일(STL, 3MF, OBJ)을 원본 그대로 받는다. download_url 을 지어내지 않는다.
@@ -344,7 +344,7 @@ async def receive_file(file: AttachedFile) -> dict:
     return await run(inbox.download, file.download_url, file.file_name)
 
 
-@mcp.tool(title="파일로 모델 만들기", meta={"ui": {"resourceUri": MODEL_URI}},
+@mcp.tool(title="Prepare a file for printing", meta={"ui": {"resourceUri": MODEL_URI}},
           annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
 async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_slot: Annotated[int, Field(ge=1, le=4)],
                        scale: Annotated[float, Field(gt=0, le=1000)] = 1,
@@ -362,7 +362,7 @@ async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_s
     return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
 
 
-@mcp.tool(title="사용 설명서", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+@mcp.tool(title="User guide", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def help() -> str:
     """이 프린터 플러그인의 사용 설명서. 처음 설치와 설정, 프린터 개발자 모드 켜기, 설정은 어디서 하는지, 무엇을 할 수 있는지, 새 AI 앱 연결, 파일 올리기, 카메라,
     오류 해결처럼 사용법이나 문제를 물으면 답하기 전에 읽는다. 프린터가 지금 되는지는 printer_status 로 함께 확인한다."""
@@ -370,13 +370,13 @@ async def help() -> str:
     return (ROOT / "help.md").read_text(encoding="utf-8") + "\n## 버튼 이름 (한국어 / 영어 / 일본어)\n" + names + "\n"
 
 
-@mcp.tool(title="프린터 상태", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+@mcp.tool(title="Printer status", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def printer_status() -> dict:
     """등록된 모든 프린터의 이름, 기종, 현재 상태, 진행률, AMS 슬롯별 재질과 색을 읽는다."""
     return await run(all_status)
 
 
-@mcp.tool(title="카메라 사진", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+@mcp.tool(title="Camera photo", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def camera_photo(printer_name: PrinterName) -> list:
     """프린터 내장 카메라로 지금 모습을 한 장 찍는다. 조명이 꺼져 있으면 찍는 동안만 켠다.
     사용자가 사진이나 출력 모습을 보고 싶어 할 때 쓴다. 사진만 보고 베드가 비었다고 단정하지 말고 사용자에게 묻는다."""
@@ -384,14 +384,14 @@ async def camera_photo(printer_name: PrinterName) -> list:
     return [json.dumps(summarize_status(status), ensure_ascii=False), Image(data=photo, format="jpeg")]
 
 
-@mcp.tool(title="출력 시작", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
+@mcp.tool(title="Start printing", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
 async def start_print(model_id: str, bed_is_clear: bool) -> dict:
     """create_model 로 만든 모델의 실제 출력을, 만들 때 고른 프린터와 AMS 슬롯으로 시작한다. 되돌릴 수 없다.
     사용자가 이 모델의 출력을 명시적으로 승인하고, 베드가 비었다고 직접 말한 경우에만 호출한다."""
     return await run(launch, model_id, bed_is_clear)
 
 
-@mcp.tool(title="출력 중지", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
+@mcp.tool(title="Stop printing", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
 async def stop_print(printer_name: PrinterName) -> dict:
     """진행 중인 출력을 취소한다. 이어서 출력할 수 없다. 사용자가 중지를 요청했을 때만 호출한다."""
     return {"state": await run(printer.stop_print, await run(pick, printer_name))}
