@@ -5,6 +5,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
+import numpy as np
 import trimesh
 
 from flatten_presets import BBL, prepare
@@ -15,6 +16,8 @@ STUDIO = r"C:\Program Files\Bambu Studio\bambu-studio.exe"
 
 
 TOWER_ZONE = 65  # 다색 출력 때 왼쪽에 비워 두는 색 교체 탑 자리 (mm)
+
+FULL = "베드를 거의 가득 채워서 놓을 수 없습니다. 앞 왼쪽 모서리를 쓰지 못하는 프린터가 있습니다. 개수나 크기를 줄이거나 베드를 나누세요."
 
 
 def run_studio(source, package, out, options):
@@ -30,7 +33,7 @@ def run_studio(source, package, out, options):
         raise RuntimeError("슬라이서가 결과를 만들지 못했습니다")
     status = json.loads(result.read_text(encoding="utf-8"))
     if status["return_code"] != 0 or not package.exists():
-        raise RuntimeError(status["error_string"])
+        raise RuntimeError(FULL if "fully inside" in status["error_string"] else status["error_string"])
 
 
 def process_changes(layer_height=0.2, infill_percent=15, walls=2, supports=False):
@@ -72,19 +75,37 @@ def slice_model(stl, machine, out, changes=None, colors=(), material="PLA"):
     return package
 
 
-def slice_multicolor(meshes, machine, out, colors, changes=None, material="PLA"):
-    """색별 메시를 한 물체로 출력하는 파일을 만든다."""
+def slice_objects(objects, machine, out, colors, changes=None, material="PLA"):
+    """물체들을 놓인 배치 그대로, 물체마다 따로 취소할 수 있게 슬라이싱한다. objects 는 물체마다 [(필라멘트 번호, 메시)].
+    돌려주는 값은 모델 좌표에서 베드 좌표로의 이동(x, y)이다."""
     sample = out / "settings.stl"  # 작은 상자를 먼저 슬라이싱해 색 수에 맞는 전체 설정을 얻는다
     trimesh.creation.box((20, 20, 1)).export(sample)
     with zipfile.ZipFile(slice_model(sample, machine, out, changes, colors, material)) as z:
         settings = json.loads(z.read("Metadata/project_settings.config"))
     width, depth = (float(v) for v in settings["printable_area"][2].split("x"))
-    settings.update(enable_prime_tower="1", wipe_tower_x=["15"], wipe_tower_y=[str(round(depth * 0.6))])
+    many = len(colors) > 1
+    settings.update(enable_prime_tower=str(int(many)))
+    if many:
+        settings.update(wipe_tower_x=["15"], wipe_tower_y=[str(round(depth * 0.6))])
+    boxes = [np.array([[m.bounds[0] for _, m in parts], [m.bounds[1] for _, m in parts]]) for parts in objects]
+    lows, highs = np.array([b[0].min(axis=0) for b in boxes]), np.array([b[1].max(axis=0) for b in boxes])
+    low, high = lows.min(axis=0), highs.max(axis=0)
+    move = (((TOWER_ZONE if many else 0) + width) / 2 - (low[0] + high[0]) / 2, depth / 2 - (low[1] + high[1]) / 2, -low[2])
+    blocked = [[float(v) for v in p.split("x")] for p in settings.get("bed_exclude_area") or [] if "x" in p]
+    if len(blocked) >= 3:  # P1, X1 시리즈가 쓰지 못하는 앞 왼쪽 모서리
+        corner = np.max(blocked, axis=0) + 1
+
+        def clear(at):
+            return (highs[:, :2] + at[:2] < (width, depth)).all() and not (lows[:, :2] + at[:2] < corner).all(axis=1).any()
+        spots = [move, (corner[0] - low[0], *move[1:]), (move[0], corner[1] - low[1], move[2])]  # 가운데, 오른쪽, 뒤쪽
+        move = next((at for at in spots if clear(at)), None)
+        if move is None:
+            raise RuntimeError(FULL)
     project, package = out / "project.3mf", out / "model.gcode.3mf"
-    write_project(project, meshes, ((TOWER_ZONE + width) / 2, depth / 2), settings)
+    write_project(project, objects, move, settings)
     run_studio(project, package, out, [])
     fill_model_id(package, machine)
-    return package
+    return [round(float(v), 3) for v in move[:2]]
 
 
 def fill_model_id(package, machine):

@@ -41,6 +41,36 @@ class PrintCommandTest(unittest.TestCase):
             print("거부:", caught.exception)
 
 
+class SkipTest(unittest.TestCase):
+    def link(self, **status):
+        link = printer.Printer.__new__(printer.Printer)
+        link.status, link.replies, link.error, link.changed = {"gcode_state": "RUNNING", "subtask_name": "ai_x", "s_obj": [8], **status}, [], None, threading.Condition()
+        link.sent = []
+        return link
+
+    def skip(self, link, answer):
+        def send(payload, qos=0):
+            link.sent.append(payload)
+            answer(link, payload)
+            return mock.Mock()
+        link.send = send
+        with mock.patch.object(printer, "connect") as connect, mock.patch.object(link, "wait", lambda condition, _: condition()):
+            connect.return_value.__enter__.return_value = link
+            printer.skip_objects(MACHINES["P1S"], "ai_x", [12, 16])
+
+    def test_confirmed(self):
+        link = self.link()
+        self.skip(link, lambda l, p: l.status.update(s_obj=[8, 12, 16]))
+        self.assertEqual([p["print"]["obj_list"] for p in link.sent], [[12, 16]])
+        self.skip(self.link(), lambda l, p: "pushing" in p and l.status.update(s_obj=[8, 12, 16]))  # 전체 상태를 물어야 알려주는 기종
+
+    def test_not_confirmed(self):
+        for link, answer in ((self.link(), lambda l, p: None), (self.link(), lambda l, p: l.replies.append({"result": "fail", "reason": "x"})),
+                             (self.link(gcode_state="FINISH"), None), (self.link(subtask_name="other"), None)):
+            with self.assertRaises(RuntimeError):
+                self.skip(link, answer)
+
+
 class PartialReportTest(unittest.TestCase):
     def test_spools_survive_partial_reports(self):
         """P1 시리즈가 출력 중에 ams 의 일부만 보내도 스풀 목록이 남는다."""

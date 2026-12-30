@@ -2,6 +2,7 @@
 import copy
 import ftplib
 import json
+import logging
 import socket
 import ssl
 import struct
@@ -16,6 +17,8 @@ from pathlib import Path
 import paho.mqtt.client as mqtt
 
 from machines import MODELS
+
+log = logging.getLogger("printer")
 
 
 def tls_context(machine):
@@ -53,7 +56,7 @@ class Printer:
         report = json.loads(message.payload).get("print", {})
         with self.changed:
             self.heard = time.monotonic()
-            if report.get("command") == "project_file":
+            if report.get("command") in ("project_file", "skip_objects"):
                 self.replies.append(report)
             else:
                 self.merge(report)
@@ -203,6 +206,7 @@ def start_print(machine, package, name, slots):
     with connect(machine) as printer:
         printer.replies = []
         command = print_command(machine, package, name, slots, printer.status)
+        printer.status["s_obj"] = []  # 앞 출력에서 취소한 물체 기록
         printer.send(command, qos=1).wait_for_publish(10)
         printer.wait(lambda: printer.status["gcode_state"] in ("PREPARE", "RUNNING", "SLICING")
                      or printer.status.get("print_error") not in (None, 0, CANCELLED)
@@ -211,6 +215,28 @@ def start_print(machine, package, name, slots):
         if state not in ("PREPARE", "RUNNING", "SLICING") or error not in (None, 0, CANCELLED):
             raise RuntimeError(f"출력이 시작되지 않았습니다: 상태 {state}, 오류 {error or 0:08X}, 응답 {printer.replies}")
         return state
+
+
+def skip_objects(machine, job, ids):
+    """출력 중인 job 에서 물체들만 취소한다. ids 는 출력 파일의 identify_id. 프린터가 반영했다고 알려야 성공이다."""
+    with connect(machine) as printer:
+        if printer.status["gcode_state"] not in ("RUNNING", "PAUSE") or printer.status.get("subtask_name") != job:
+            raise RuntimeError("그 모델을 출력하는 중이 아닙니다")
+
+        def done():
+            return set(ids) <= {int(i) for i in printer.status.get("s_obj") or []}
+
+        def refused():
+            return any(str(r.get("result", "")).lower() == "fail" for r in printer.replies)
+        if not done():
+            printer.replies = []
+            printer.send({"print": {"sequence_id": "20002", "command": "skip_objects", "obj_list": ids}}, qos=1).wait_for_publish(10)
+            if not printer.wait(lambda: done() or refused(), 10):
+                printer.refresh()  # 바뀐 것을 스스로 알리지 않는 기종도 있어 전체 상태를 다시 묻는다
+                printer.wait(lambda: done() or refused(), 15)
+        if not done():
+            log.warning("물체 취소가 확인되지 않음: %s", printer.replies)
+            raise RuntimeError("프린터가 물체 취소를 받아들였는지 확인되지 않았습니다. 카메라로 확인하고, 계속 출력되면 일시정지하거나 중지하세요.")
 
 
 def stop_print(machine):

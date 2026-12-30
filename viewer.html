@@ -7,6 +7,7 @@
 body{margin:0;font:15px/1.4 var(--font-sans,system-ui,sans-serif);color:var(--color-text-primary,CanvasText)}
 #view{position:relative;height:min(75vw,440px);background:#1b2024;border-radius:var(--border-radius-md,8px);overflow:hidden}
 canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+#labels{position:absolute;inset:0;overflow:hidden;pointer-events:none}#labels span{position:absolute;left:0;top:0;min-width:24px;padding:1px 6px;border-radius:12px;background:#fff;color:#1b2024;font-weight:700;font-size:.85rem;text-align:center;box-shadow:0 0 0 1px #0006}#labels .front{background:#1b2024;color:#fff}
 #cover{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;text-align:center;color:#fff;background:#1b2024cc}
 [hidden]{display:none!important}
 button{min-height:44px;padding:0 14px;border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:8px;background:none;color:inherit;font:inherit;font-weight:600;cursor:pointer}
@@ -19,7 +20,7 @@ input{width:100%;height:44px;margin:0;accent-color:#2f9e74}
 #tools{display:flex;flex-wrap:wrap;gap:8px;padding-bottom:4px}
 .full #view{height:calc(100vh - 215px)}.full body{padding:8px}
 </style></head><body>
-<div id="view"><canvas id="canvas" tabindex="0" aria-label="슬라이싱 3D 화면. 화살표 키로 돌립니다."></canvas><div id="cover"><span id="message" role="status">모델을 기다리는 중…</span><button id="again" hidden>다시 시도</button></div></div>
+<div id="view"><canvas id="canvas" tabindex="0" aria-label="슬라이싱 3D 화면. 화살표 키로 돌립니다."></canvas><div id="labels" hidden></div><div id="cover"><span id="message" role="status">모델을 기다리는 중…</span><button id="again" hidden>다시 시도</button></div></div>
 <div id="controls" hidden>
 <div id="slide"><button id="down" aria-label="한 층 아래">−</button><input id="layer" type="range" min="1" aria-label="보이는 층"><button id="up" aria-label="한 층 위">+</button></div>
 <div id="text"><strong id="where"></strong><span id="facts"></span></div>
@@ -149,7 +150,7 @@ function frameModel() {
     if (!pass && (u8[i * 16 + 13] & 15) === 6) continue;
     for (const k of [0, 2]) for (const a of [0, 1]) { const v = u16[i * 8 + k + a] / 100; lo[a] = Math.min(lo[a], v); hi[a] = Math.max(hi[a], v); }
   }
-  const z = meta.z.at(-1); center = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, z / 2];
+  reach = [hi[1]]; const z = meta.z.at(-1); center = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, z / 2];
   home = {yaw: -.65, pitch: .62, away: Math.max(12, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], z) * 1.42)}; view = {...home};
 }
 function matrix(aspect) {
@@ -173,10 +174,24 @@ function render() {
   const n = +$("layer").value, sharp = detail && detail.layer === n;
   paintMesh(plate, plate.count); paintMesh(base, base.starts[sharp ? n - 1 : n]);
   if (sharp) paintMesh(detail, detail.count);
+  // 물체 번호는 물체 윗면 가운데에 띄운다
+  [...$("labels").children].forEach((e, i) => {
+    const p = [...spots[i], 1], [x, y, , q] = [0, 1, 2, 3].map(r => p.reduce((sum, v, k) => sum + m[k * 4 + r] * v, 0));
+    e.style.visibility = q > 0 ? "" : "hidden";
+    e.style.transform = `translate(${(x / q + 1) / 2 * c.clientWidth}px,${(1 - y / q) / 2 * c.clientHeight}px) translate(-50%,-50%)`;
+  });
+}
+let spots = [];
+function number() {
+  const labels = meta.labels || [];
+  $("labels").hidden = !labels.length; if (!labels.length) return $("labels").replaceChildren();
+  spots = labels.map(l => l.slice(1));
+  const u = labels.map(l => l[1]); spots.push([(Math.min(...u) + Math.max(...u)) / 2, Math.max(0, origin[1] * 2 - Math.max(...reach)) - 6, 0]);
+  $("labels").replaceChildren(...[...labels.map(l => String(l[0])), tr("프린터 앞쪽")].map((t, i) => { const e = document.createElement("span"); e.textContent = t; if (i === labels.length) e.className = "front"; return e; }));
 }
 
 // ---- 조작 ----
-let timer = 0;
+let timer = 0, reach = [0];
 function moved() {
   const n = +$("layer").value, last = meta.z.length;
   $("where").textContent = tr(`${n} / ${last}층 · 높이 ${meta.z[n - 1]}mm`); $("down").disabled = n <= 1; $("up").disabled = n >= last;
@@ -232,7 +247,7 @@ async function start() {
     const rest = await Promise.all(Array.from({length: first.pieces - 1}, (_, i) => ask({piece: i + 1})));
     base = upload(await unpack([first, ...rest].map(r => r.data).join("")));
     meta.kinds = [...new Set(Array.from({length: base.count}, (_, i) => new Uint8Array(base.data, i * 16 + 13, 1)[0] & 15)), 1, 2, 3]; detail = null;
-    plate = upload(makePlate()); frameModel(); origin = [...center];
+    plate = upload(makePlate()); frameModel(); origin = [...center]; number();
     byTool = meta.colors.length > 1; gl.uniform3fv(at.colors, [...PAINT.flatMap(rgb), ...Array(8).fill([.6, .6, .6]).flat(), ...Array.from({length: 8}, (_, i) => visible(meta.colors[i] || "#999999")).flat()]);
     $("layer").max = meta.z.length; $("layer").value = meta.z.length; $("controls").hidden = false;
     $("facts").textContent = `${meta.printer} · ${meta.size_mm.join(" × ")}mm · ${tr(meta.minutes >= 60 ? `${Math.floor(meta.minutes / 60)}시간 ${meta.minutes % 60}분` : `${meta.minutes}분`)} · ${meta.grams}g`;

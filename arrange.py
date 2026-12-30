@@ -20,6 +20,12 @@ def load_parts(folder):
     return info, [trimesh.load(f) for f in files]
 
 
+def split(meshes, objects):
+    """물체마다 [(색 번호(1부터), 메시)]."""
+    return [[(color, mesh if len(own) == len(mesh.faces) else mesh.submesh([own], append=True, repair=False))
+             for color, (mesh, own) in enumerate(zip(meshes, faces), 1) if len(own)] for _, faces in objects]
+
+
 def find_objects(meshes):
     """따로 옮길 수 있는 물체들: [(범위, 메시마다 면 번호)]. 위에서 볼 때 겹치는 조각(글자, 속 빈 공간, 맞물린 부품)은 함께 묶는다."""
     labels, lows, highs = [], [], []
@@ -45,16 +51,15 @@ def find_objects(meshes):
     return sorted(found, key=lambda item: tuple(item[0][0]))
 
 
-def describe(folder, names=()):
+def describe(slots, objects, names=()):
     """물체 목록. names 는 [(이름, 범위)] 로, 여러 모델을 모은 베드에서 물체의 출처를 알려준다."""
-    info, meshes = load_parts(folder)
     result = []
-    for number, (bounds, faces) in enumerate(find_objects(meshes), 1):
+    for number, (bounds, faces) in enumerate(objects, 1):
         center = bounds.mean(axis=0)
         name = next((n for n, box in names if (box[0][:2] <= center[:2]).all() and (center[:2] <= box[1][:2]).all()), None)
         result.append({"number": number, **({"name": name} if name else {}), "size_mm": [round(float(v), 1) for v in np.ptp(bounds, axis=0)],
                        "center_xy_mm": [round(float(v), 1) for v in center[:2]],
-                       "ams_slots": [slot for slot, f in zip(info["ams_slots"], faces) if len(f)]})
+                       "ams_slots": [slot for slot, f in zip(slots, faces) if len(f)]})
     return result
 
 

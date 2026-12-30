@@ -174,7 +174,10 @@ def load(folder):
 def describe(folder, bed):
     """화면이 처음에 받는 정보."""
     data, info = load(folder), json.loads((folder / "info.json").read_text(encoding="utf-8"))
-    return {"name": info["name"], "printer": info["printer"], "minutes": info["minutes"], "grams": info["grams"],
+    move, objects = info.get("offset"), info.get("objects", [])
+    labels = [[o["number"], round(o["center_xy_mm"][0] + move[0], 1), round(o["center_xy_mm"][1] + move[1], 1), o["size_mm"][2]]
+              for o in objects] if move and len(objects) > 1 else []  # 화면에 띄울 물체 번호와 자리
+    return {"labels": labels, "name": info["name"], "printer": info["printer"], "minutes": info["minutes"], "grams": info["grams"],
             "size_mm": info["size_mm"], "colors": info.get("colors") or ["#8E9089"], "bed": list(bed[:2]), "step": int(data["step"]),
             "z": [round(float(v), 2) for v in data["z"]], "h": [round(float(v), 2) for v in data["h"]]}
 

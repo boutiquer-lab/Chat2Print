@@ -295,6 +295,51 @@ class McpTest(unittest.TestCase):
         self.assertIn("A2L 용으로", self.bed((ring["model_id"],), printer_name="P1S").content[0].text)
         self.assertEqual(self.info(self.bed((ring["model_id"], None, 1, [3]), printer_name="P1S"))["ams_slots"], [3])
 
+    def test_cancel_one(self):
+        """여러 개 중 하나만 취소한다. 번호, 화면의 자리, 프린터에 보내는 번호, 출력 파일의 표시가 모두 같은 물체를 가리킨다."""
+        for printer_name in ("P1S", "A2L"):
+            made = self.info(self.make((1, "for(i=[0:3]) translate([i*30,0,0]) cube([10+i*4,15,3]);"), printer_name=printer_name))
+            model = made["model_id"]
+            self.assertTrue(made["can_cancel_one"])
+            self.assertNotIn("skip_ids", made)
+            folder = mcp_server.MODELS / model
+            ids = json.loads((folder / "info.json").read_text(encoding="utf-8"))["skip_ids"]
+            labels = json.loads(self.call("model_view_data", model_id=model).content[0].text)["labels"]
+            with zipfile.ZipFile(folder / "model.gcode.3mf") as z:
+                code = z.read("Metadata/plate_1.gcode").decode()
+            for number, x, y, _ in labels:
+                block = re.findall(rf"start printing object, unique label id: {ids[str(number)]}\n(.*?); stop printing object", code, re.S)
+                xs = [float(v) for b in block for v in re.findall(r"^G1 X([\d.]+) .*E[\d.]", b, re.M)]
+                self.assertAlmostEqual((min(xs) + max(xs)) / 2, x, delta=1)
+                self.assertAlmostEqual(max(xs) - min(xs), made["objects"][number - 1]["size_mm"][0], delta=1)
+            self.assertEqual(len(re.findall(r"^M624 ", code, re.M)) > 4, True)
+            want = dict(printer_name=printer_name, model_id=model, user_confirmed=True)
+            self.assertIn("출력하는 중이 아닙니다", self.call("cancel_objects", **want, object_numbers=[2]).content[0].text)
+            busy = {**copy.deepcopy(READY), "gcode_state": "RUNNING", "subtask_name": f"ai_{model}", "s_obj": [ids["4"]]}
+            self.fakes["read_status"].return_value = busy
+            with mock.patch.object(mcp_server.printer, "skip_objects") as skip:
+                self.assertIn("확인받으세요", self.call("cancel_objects", **{**want, "user_confirmed": False}, object_numbers=[2]).content[0].text)
+                self.assertIn("9번 물체가 없습니다", self.call("cancel_objects", **want, object_numbers=[9]).content[0].text)
+                self.assertIn("stop_print", self.call("cancel_objects", **want, object_numbers=[1, 2, 3]).content[0].text)
+                skip.assert_not_called()
+                done = json.loads(self.call("cancel_objects", **want, object_numbers=[2, 2]).content[0].text)
+                self.assertEqual((done["cancelled"], done["still_printing"]), ([2, 4], [1, 3]))
+                self.assertEqual(skip.call_args.args[1:], (f"ai_{model}", [ids["2"]]))
+            self.assertEqual(json.loads(self.call("printer_status").content[0].text)[printer_name]["cancelled_objects"], [4])
+            self.fakes["read_status"].return_value = READY
+
+    def test_full_bed_of_objects(self):
+        """베드를 거의 채워도 만들어지고, P1S 가 못 쓰는 앞 왼쪽 모서리는 피한다. 더 채우면 쉬운 말로 거절한다."""
+        full = self.make((1, "for(x=[0:4],y=[0:4]) translate([x*50,y*50,0]) cube([48,48,0.6]);"), printer_name="P1S")
+        self.assertIn("가득 채워서", full.content[0].text)
+        for kind, count, size in (("P1S", 5, 45), ("A2L", 6, 50)):
+            made = self.info(self.make((1, f"for(x=[0:{count-1}],y=[0:{count-1}]) translate([x*{size},y*{size},0]) cube([{size-2},{size-2},0.6]);"), printer_name=kind))
+            self.assertEqual(made["object_count"], count * count)
+            self.assertEqual((made["can_cancel_one"], made["warnings"]), (True, []))
+            if kind == "P1S":
+                labels = json.loads(self.call("model_view_data", model_id=made["model_id"]).content[0].text)["labels"]
+                self.assertFalse([l for l in labels if l[1] - 21.5 < 18 and l[2] - 21.5 < 28])
+
     def test_arrange_two_colors(self):
         """색이 다른 모델을 한 베드에 모아도 색이 유지되고 색 교체 탑과 겹치지 않는다."""
         full = copy.deepcopy(READY)
@@ -309,6 +354,7 @@ class McpTest(unittest.TestCase):
         with zipfile.ZipFile(mcp_server.MODELS / both["model_id"] / "model.gcode.3mf") as z:
             tower, model = self.lanes(z.read("Metadata/plate_1.gcode").decode())
         self.assertLess(max(tower), min(model))
+        self.assertTrue(both["can_cancel_one"])
         one = self.info(self.bed((sign["model_id"], None, 1, [2]), printer_name="P1S"))
         self.assertEqual((one["ams_slots"], one["color_changes"]), ([2], 0))
         changed = copy.deepcopy(full)
@@ -472,9 +518,9 @@ class McpTest(unittest.TestCase):
         """플러그인을 새로고침하지 않은 앱이 기억하는 예전 화면 주소도 열린다."""
         async def go():
             async with connect(self.url) as client:
-                return [(await client.read_resource(f"ui://printer/{name}.html")).contents[0].text for name in ("live-1", "live-2", "model-1", "model-2")]
-        live_1, live_2, model_1, model_2 = anyio.run(go)
-        self.assertEqual((live_1, model_1), (live_2, model_2))
+                return [(await client.read_resource(f"ui://printer/{name}.html")).contents[0].text for name in ("live-1", "live-2", "model-1", "model-3")]
+        live_1, live_2, model_1, model_3 = anyio.run(go)
+        self.assertEqual((live_1, model_1), (live_2, model_3))
         self.assertIn("live_frame", live_1)
 
     def test_http_access(self):

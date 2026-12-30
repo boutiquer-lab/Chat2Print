@@ -36,7 +36,7 @@ from auth import SCOPE, Login
 from live import LiveCamera
 from machines import MACHINES, MODELS as MODEL_TABLE, pick
 import toolpath
-from slice import ROOT, TOWER_ZONE, process_changes, slice_model, slice_multicolor
+from slice import ROOT, TOWER_ZONE, process_changes, slice_model, slice_objects
 
 MODELS = ROOT / "models_ai"
 PUBLIC_HOST = config.load()["public_host"] or "localhost"
@@ -46,7 +46,7 @@ work_lock = threading.Lock()   # 슬라이서는 한 번에 하나
 print_lock = threading.Lock()
 
 LIVE_URI = "ui://printer/live-2.html"  # 화면을 고치면 번호를 올린다 (대화 앱이 이전 화면을 기억할 수 있다)
-MODEL_URI = "ui://printer/model-2.html"
+MODEL_URI = "ui://printer/model-3.html"
 
 
 class Cameras(dict):
@@ -66,10 +66,10 @@ for uri in (LIVE_URI, "ui://printer/live-1.html"):  # 앱은 플러그인을 새
     apps.add_html_resource(uri, languages.with_translations(ROOT / "live.html"), title="Live camera")
 
 
-for uri in (MODEL_URI, "ui://printer/model-1.html"):  # 앱은 플러그인을 새로고침할 때까지 예전 주소를 부르므로 지우지 않는다
+for uri in (MODEL_URI, "ui://printer/model-1.html", "ui://printer/model-2.html"):  # 앱은 플러그인을 새로고침할 때까지 예전 주소를 부르므로 지우지 않는다
     apps.add_html_resource(uri, languages.with_translations(ROOT / "viewer.html"), title="3D preview")
 HELP_LABELS = ("프린터 설정", "설정 열기", "주소 복사", "코드 복사", "승인 코드 복사", "연결 끊기", "카메라 보기", "출력 중지", "연결 시험 후 저장", "프린터 추가", "연결 시험 후 추가", "등록 삭제")
-MAX_LISTED = 40  # AI 에게 알려주는 물체 수
+MAX_LISTED = 64  # AI 에게 알려주는 물체 수. 프린터가 구분할 수 있는 수이기도 하다.
 PIECE = 90_000  # 한 번에 보내는 글자 수. 실시간 화면 사진과 비슷한 크기라 대화 앱이 받아 준다.
 
 
@@ -104,7 +104,10 @@ def shown(model_id):
 def object_list(folder):
     """만들 때 적어 둔 물체 목록. 이 기능이 없던 때 만든 모델은 지금 찾는다."""
     info = json.loads((folder / "info.json").read_text(encoding="utf-8"))
-    return info["objects"] if "objects" in info else arrange.describe(folder)[:MAX_LISTED]
+    if "objects" in info:
+        return info["objects"]
+    info, meshes = arrange.load_parts(folder)
+    return arrange.describe(info["ams_slots"], arrange.find_objects(meshes))[:MAX_LISTED]
 
 
 @apps.tool(resource_uri=MODEL_URI, title="3D preview",
@@ -113,7 +116,8 @@ async def show_model(model_id: str) -> dict:
     """이미 만든 모델의 슬라이싱 결과를 대화창에 3D 로 다시 띄운다. 사용자가 돌려 보고 층별로 볼 수 있다.
     create_model 은 스스로 3D 화면을 띄우므로 그 직후에는 부르지 않는다. 출력 중인 모델은
     printer_status 의 job 이름 ai_<model_id> 에서 알 수 있다. 화면은 사용자만 본다.
-    결과의 objects 는 arrange_bed 로 따로 옮길 수 있는 물체의 번호, 크기, 위치다."""
+    물체가 여럿이면 화면에 번호가 보인다. 결과의 objects 는 그 번호의 크기와 위치다(x 는 왼쪽에서 오른쪽, y 는 앞에서 뒤).
+    arrange_bed 로 옮기거나 cancel_objects 로 취소할 때 이 번호를 쓴다."""
     return await run(shown, model_id)
 
 
@@ -160,6 +164,7 @@ mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, aut
    arrange_bed 로 원하는 구성의 베드를 새로 만드는 것이다. 바뀐 베드마다 한 번씩 부르고, 베드 1, 베드 2 처럼 번호를 붙여 구성을 보여준다.
    베드를 지워 달라면 번호 목록에서 빼면 된다. 지난 대화의 모델은 list_models 로 찾는다.
 4. 사용자가 승인하고 베드가 비었다고 답하면 start_print. 승인 없이 출력을 시작하지 않는다.
+   여러 개를 출력하다 일부만 실패했으면 전체를 중지하지 말고 cancel_objects 로 그 물체만 취소하자고 한다.
    한 프린터는 한 번에 베드 하나만 출력한다. 다음 베드는 앞 출력이 끝나고 출력물을 치웠다는 답을 들은 뒤에 다시 승인받아 시작한다.
 설정하는 곳, 사용법, 할 수 있는 일, 연결 문제를 물으면 추측하지 말고 help 를 읽고 답한다.""")
 
@@ -327,15 +332,24 @@ def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes
     bed = usable_bed(machine, len(meshes))
     if any(s > limit for s, limit in zip(size, bed)):
         raise ValueError(f"{machine.name} 베드보다 큽니다: {size} mm (이 색 수에서 최대 {bed})")
-    if len(meshes) == 1:
-        meshes[0].export(folder / "model.stl")
+    files = [folder / "model.stl"] if len(meshes) == 1 else [folder / f"part{i}.stl" for i in range(1, len(meshes) + 1)]
+    for mesh, file in zip(meshes, files):  # 나중에 다른 베드로 옮길 때도 쓴다. 물체 번호가 늘 같도록 저장한 파일에서 센다.
+        mesh.export(file)
+    saved = [trimesh.load(file) for file in files]
+    objects, offset = arrange.find_objects(saved), None
+    try:
+        if len(meshes) > 1 or 1 < len(objects) <= MAX_LISTED:
+            groups = arrange.split(saved, objects) if len(objects) <= MAX_LISTED else [list(enumerate(saved, 1))]
+            offset = slice_objects(groups, machine, folder, colors, changes, material)
+    except RuntimeError as error:
+        if len(meshes) > 1:
+            raise
+        warnings = [*warnings, f"물체를 하나씩 구분하지 못해 한 덩어리로 준비했습니다. 출력 중에 하나만 취소할 수 없습니다. ({error})"]
+    if offset is None:
         slice_model(folder / "model.stl", machine, folder, changes, colors, material)
-    else:
-        for i, mesh in enumerate(meshes, 1):  # 나중에 다른 베드로 옮길 때 쓴다
-            mesh.export(folder / f"part{i}.stl")
-        slice_multicolor(meshes, machine, folder, colors, changes, material)
     with zipfile.ZipFile(folder / "model.gcode.3mf") as z:
         plate = ET.fromstring(z.read("Metadata/slice_info.config")).find("plate")
+        skip_ids = {o.get("name"): int(o.get("identify_id")) for o in plate.findall("object")}
         preview = z.read("Metadata/plate_1.png")
         swaps = len(re.findall(r"^\s*T[0-3]\s*$", z.read("Metadata/plate_1.gcode").decode("utf-8", "replace"), re.M))
     values = {m.get("key"): m.get("value") for m in plate.findall("metadata")}
@@ -345,10 +359,11 @@ def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes
             "layer_height": changes["layer_height"], "infill": changes["sparse_infill_density"], "walls": changes["wall_loops"],
             "material": material, "separate_pieces_per_part": [int(m.body_count) for m in meshes],
             "watertight": all(m.is_watertight for m in meshes), "warnings": warnings[:10], **extra}
-    (folder / "info.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
-    objects = arrange.describe(folder, names)
-    info.update(object_count=len(objects), objects=objects[:MAX_LISTED])
-    (folder / "info.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+    separate = offset is not None and len(objects) > 1 and values.get("label_object_enabled") == "true" \
+        and set(skip_ids) == {str(n) for n in range(1, len(objects) + 1)}
+    info.update(object_count=len(objects), can_cancel_one=separate, objects=arrange.describe(slots, objects, names)[:MAX_LISTED])
+    private = {"offset": offset, "skip_ids": skip_ids if separate else {}}  # 화면과 취소 명령에만 쓴다
+    (folder / "info.json").write_text(json.dumps({**info, **private}, ensure_ascii=False), encoding="utf-8")
     return info, preview
 
 
@@ -369,7 +384,8 @@ def all_status():
     result = {}
     for machine in list(MACHINES.values()):  # 한 대가 꺼져 있어도 다른 한 대는 보여준다
         try:
-            result[machine.name] = {"model": machine.kind, "tested_model": MODEL_TABLE[machine.kind].tested, "max_size_mm": machine.bed, **summarize_status(printer.read_status(machine))}
+            result[machine.name] = {"model": machine.kind, "tested_model": MODEL_TABLE[machine.kind].tested, "max_size_mm": machine.bed, **summarize_status(status := printer.read_status(machine)),
+                                    "cancelled_objects": cancelled_objects(status)}
         except Exception as error:
             result[machine.name] = {"unavailable": str(error) or type(error).__name__}
     if not result:
@@ -393,7 +409,41 @@ def launch(model_id, bed_is_clear):
             raise ValueError("모델을 만든 뒤 AMS 스풀이 바뀌었습니다. printer_status 를 다시 보고 새로 만드세요.")
         printer.upload(machine, package, name)
         state = printer.start_print(machine, package, name, slots)
-    return {"state": state, **info}
+    return {"state": state, **{k: v for k, v in info.items() if k not in ("offset", "skip_ids")}}
+
+
+def job_info(status):
+    """지금 출력 중인 우리 모델의 정보. 우리 모델이 아니면 None."""
+    found = re.fullmatch(r"ai_([0-9a-f]{8})", status.get("subtask_name") or "")
+    file = MODELS / found[1] / "info.json" if found else None
+    return json.loads(file.read_text(encoding="utf-8")) if file and file.exists() else None
+
+
+def cancelled_objects(status):
+    ids, info = {int(i) for i in status.get("s_obj") or []}, job_info(status)
+    return [int(n) for n, i in (info or {}).get("skip_ids", {}).items() if i in ids]
+
+
+def cancel(machine, model_id, numbers, confirmed):
+    if not confirmed:
+        raise ValueError("취소하면 되살릴 수 없습니다. 3D 화면의 번호를 사용자에게 보여주고 확인받으세요.")
+    with print_lock:
+        status = printer.read_status(machine)
+        info = job_info(status)
+        if not info or info["model_id"] != model_id or status["gcode_state"] not in ("RUNNING", "PAUSE"):
+            raise ValueError(f"{machine.name} 은 지금 그 모델을 출력하는 중이 아닙니다. printer_status 의 job 을 확인하세요.")
+        ids = info.get("skip_ids")
+        if not ids:
+            raise ValueError("이 출력은 물체를 하나씩 구분하지 않고 보낸 것이라 하나만 취소할 수 없습니다. 일시정지하고 치우거나 stop_print 로 전체를 중지하세요.")
+        wrong = [n for n in numbers if str(n) not in ids]
+        if wrong:
+            raise ValueError(f"{wrong[0]}번 물체가 없습니다. 번호는 1~{len(ids)} 입니다.")
+        already = cancelled_objects(status)
+        if len(set(numbers) | set(already)) == len(ids):
+            raise ValueError("남는 물체가 없습니다. 전체를 멈추려면 stop_print 를 쓰세요.")
+        printer.skip_objects(machine, f"ai_{model_id}", [ids[str(n)] for n in dict.fromkeys(numbers)])
+    gone = sorted(set(numbers) | set(already))
+    return {"cancelled": gone, "still_printing": [int(n) for n in ids if int(n) not in gone], "note": "프린터가 취소를 반영했다고 확인했다."}
 
 
 async def run(function, *args):
@@ -518,9 +568,20 @@ async def start_print(model_id: str, bed_is_clear: bool) -> dict:
     return await run(launch, model_id, bed_is_clear)
 
 
+@mcp.tool(title="Cancel some objects", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
+async def cancel_objects(printer_name: PrinterName, model_id: str, object_numbers: Annotated[list[int], Field(min_length=1, max_length=64)],
+                         user_confirmed: bool) -> dict:
+    """출력 중인 베드에서 실패한 물체만 취소하고 나머지는 계속 출력한다. 되돌릴 수 없다.
+    순서: printer_status 의 job(ai_<model_id>)으로 모델을 찾고, show_model 로 번호가 붙은 3D 화면을 보여준다. 필요하면 camera_photo 로 살펴보고,
+    사용자에게 몇 번을 취소할지 묻는다. 사진만 보고 번호를 단정하지 않는다. 사용자가 번호를 직접 확인한 경우에만 user_confirmed=true 로 부른다.
+    엉킨 필라멘트가 남아 있으면 다른 물체도 망칠 수 있으니, 프린터 화면에서 일시정지하고 치운 뒤 다시 시작하라고 알려준다."""
+    return await run(cancel, await run(pick, printer_name), model_id, object_numbers, user_confirmed)
+
+
 @mcp.tool(title="Stop printing", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
 async def stop_print(printer_name: PrinterName) -> dict:
-    """진행 중인 출력을 취소한다. 이어서 출력할 수 없다. 사용자가 중지를 요청했을 때만 호출한다."""
+    """진행 중인 출력을 취소한다. 이어서 출력할 수 없다. 사용자가 전체 중지를 요청했을 때만 호출한다.
+    일부 물체만 실패했으면 cancel_objects 를 쓴다."""
     return {"state": await run(printer.stop_print, await run(pick, printer_name))}
 
 

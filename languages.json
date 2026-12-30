@@ -1,4 +1,7 @@
 {
+"그 모델을 출력하는 중이 아닙니다": ["That model is not being printed", "そのモデルは印刷中ではありません"],
+"프린터가 물체 취소를 받아들였는지 확인되지 않았습니다. 카메라로 확인하고, 계속 출력되면 일시정지하거나 중지하세요.": ["The printer did not confirm that the object was cancelled. Check the camera, and pause or stop the print if it is still being printed.", "オブジェクトのキャンセルを確認できませんでした。カメラで確認し、印刷が続いている場合は一時停止または中止してください。"],
+"프린터 앞쪽": ["Printer front", "プリンター正面"],
 "시험 중": ["experimental", "試験中"],
 "이 기종의 카메라는 아직 지원하지 않습니다": ["This model's camera is not supported yet", "この機種のカメラにはまだ対応していません"],
 "바깥 주소도 닫으려면 명령 창에서 tailscale funnel reset 을 실행하세요. 다른 용도로 쓰는 Funnel 도 함께 닫힙니다.": ["To close the public address too, run: tailscale funnel reset (this also closes Funnels you use for other things).", "公開アドレスも閉じるには tailscale funnel reset を実行してください。ほかの用途の Funnel も一緒に閉じます。"],
