@@ -55,3 +55,6 @@ Chat2Print は無料です。コーヒー 1 杯分の支援ができる方法を
 
 ## ライセンス
 [GNU AGPL v3](LICENSE)。改変して配布またはサービスとして提供する場合は、そのソースも公開する必要があります。開発者向けの案内は[英語版](README.md#for-developers)にあります。
+
+---
+[Claude Code](https://claude.com/claude-code) の助けを借りて作り、実際の P1S と A2L で試しました。

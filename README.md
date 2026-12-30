@@ -60,3 +60,6 @@ Chat2Print is free. A way to buy the author a coffee will be added here.
 
 ## License
 [GNU AGPL v3](LICENSE). If you change it and distribute it or offer it as a service, you must publish your source too.
+
+---
+Built with the help of [Claude Code](https://claude.com/claude-code) and tested on a real P1S and A2L.

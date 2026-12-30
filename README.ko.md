@@ -55,3 +55,6 @@ Chat2Print는 무료입니다. 커피 한 잔 값을 보탤 수 있는 방법을
 
 ## 라이선스
 [GNU AGPL v3](LICENSE). 고쳐서 배포하거나 서비스로 제공하면 그 소스도 공개해야 합니다. 개발자용 안내는 [영어 문서](README.md#for-developers)에 있습니다.
+
+---
+[Claude Code](https://claude.com/claude-code)의 도움을 받아 만들고, 실제 P1S와 A2L로 시험했습니다.
