@@ -9,6 +9,7 @@ import re
 import secrets
 import subprocess
 import threading
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from functools import partial
@@ -26,6 +27,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+import arrange
 import config
 import importer
 import languages
@@ -67,6 +69,7 @@ for uri in (LIVE_URI, "ui://printer/live-1.html"):  # 앱은 플러그인을 새
 for uri in (MODEL_URI, "ui://printer/model-1.html"):  # 앱은 플러그인을 새로고침할 때까지 예전 주소를 부르므로 지우지 않는다
     apps.add_html_resource(uri, languages.with_translations(ROOT / "viewer.html"), title="3D preview")
 HELP_LABELS = ("프린터 설정", "설정 열기", "주소 복사", "코드 복사", "승인 코드 복사", "연결 끊기", "카메라 보기", "출력 중지", "연결 시험 후 저장", "프린터 추가", "연결 시험 후 추가", "등록 삭제")
+MAX_LISTED = 40  # AI 에게 알려주는 물체 수
 PIECE = 90_000  # 한 번에 보내는 글자 수. 실시간 화면 사진과 비슷한 크기라 대화 앱이 받아 준다.
 
 
@@ -89,14 +92,29 @@ def view_data(model_id, piece, layer):
     return result
 
 
+def shown(model_id):
+    folder = model_folder(model_id)
+    name = json.loads((folder / "info.json").read_text(encoding="utf-8"))["name"]
+    try:
+        return {"model_id": model_id, "name": name, "objects": object_list(folder), "note": "3D 화면을 띄웠다."}
+    except ValueError as error:  # 예전 모델은 보기만 된다
+        return {"model_id": model_id, "name": name, "note": f"3D 화면을 띄웠다. {error}"}
+
+
+def object_list(folder):
+    """만들 때 적어 둔 물체 목록. 이 기능이 없던 때 만든 모델은 지금 찾는다."""
+    info = json.loads((folder / "info.json").read_text(encoding="utf-8"))
+    return info["objects"] if "objects" in info else arrange.describe(folder)[:MAX_LISTED]
+
+
 @apps.tool(resource_uri=MODEL_URI, title="3D preview",
            annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def show_model(model_id: str) -> dict:
     """이미 만든 모델의 슬라이싱 결과를 대화창에 3D 로 다시 띄운다. 사용자가 돌려 보고 층별로 볼 수 있다.
     create_model 은 스스로 3D 화면을 띄우므로 그 직후에는 부르지 않는다. 출력 중인 모델은
-    printer_status 의 job 이름 ai_<model_id> 에서 알 수 있다. 화면은 사용자만 본다."""
-    folder = await run(model_folder, model_id)
-    return {"model_id": model_id, "name": json.loads((folder / "info.json").read_text(encoding="utf-8"))["name"], "note": "3D 화면을 띄웠다."}
+    printer_status 의 job 이름 ai_<model_id> 에서 알 수 있다. 화면은 사용자만 본다.
+    결과의 objects 는 arrange_bed 로 따로 옮길 수 있는 물체의 번호, 크기, 위치다."""
+    return await run(shown, model_id)
 
 
 @apps.tool(resource_uri=MODEL_URI, visibility=["app"], title="3D preview data",
@@ -138,7 +156,11 @@ mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, aut
 3. 미리보기, 크기, 시간, 무게를 보여주고 출력할지, 베드가 비었는지 묻는다.
    사용자가 3D 파일(STL, 3MF, OBJ)을 갖고 있으면 OpenSCAD 로 다시 그리지 말고 원본을 쓴다:
    ChatGPT 에서 첨부했으면 receive_file, 그 밖에는 get_upload_link 로 링크를 준 다음 import_model.
+   한 베드(플레이트)가 모델 하나(model_id)다. 물체를 새 베드로 빼기, 다른 베드에 추가하기, 베드에서 빼기, 개수 늘리기는 모두
+   arrange_bed 로 원하는 구성의 베드를 새로 만드는 것이다. 바뀐 베드마다 한 번씩 부르고, 베드 1, 베드 2 처럼 번호를 붙여 구성을 보여준다.
+   베드를 지워 달라면 번호 목록에서 빼면 된다. 지난 대화의 모델은 list_models 로 찾는다.
 4. 사용자가 승인하고 베드가 비었다고 답하면 start_print. 승인 없이 출력을 시작하지 않는다.
+   한 프린터는 한 번에 베드 하나만 출력한다. 다음 베드는 앞 출력이 끝나고 출력물을 치웠다는 답을 들은 뒤에 다시 승인받아 시작한다.
 설정하는 곳, 사용법, 할 수 있는 일, 연결 문제를 물으면 추측하지 말고 help 를 읽고 답한다.""")
 
 
@@ -190,6 +212,13 @@ def render_part(folder, number, scad):
     return trimesh.load(stl), [line.strip() for line in log.splitlines() if "WARNING" in line]
 
 
+class BedItem(BaseModel):
+    source_model_id: str = Field(description="가져올 모델의 model_id")
+    objects: list[int] | None = Field(None, description="그 모델에서 가져올 물체 번호들. 비우면 전부")
+    copies: int = Field(1, ge=1, le=50, description="개수")
+    ams_slots: list[int] | None = Field(None, max_length=4, description="색을 바꿀 때만 쓴다. 원본 ams_slots 와 같은 순서의 새 슬롯들, 또는 전체를 한 색으로 할 슬롯 하나")
+
+
 def slot_filaments(machine, slots):
     """슬롯들의 (재질, 색 목록). 재질은 지원하는 것이고 모두 같아야 한다."""
     loaded = spools(printer.read_status(machine))
@@ -233,16 +262,77 @@ def build_file(machine, name, file_id, slot, scale, rotate, supports=False, **qu
                             source_file=source["file_name"], scale=scale, rotate=list(rotate))
 
 
-def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes, warnings, **extra):
+def item_slots(machine, item, info, loaded):
+    """이 베드에서 쓸 슬롯들. 색이 말없이 바뀌지 않도록, 원본과 달라졌으면 다시 고르게 한다."""
+    old = info["ams_slots"]
+    if item.ams_slots:
+        if len(item.ams_slots) not in (1, len(old)) or not all(1 <= s <= 4 for s in item.ams_slots):
+            raise ValueError(f"'{info['name']}' 의 ams_slots 는 1개나 {len(old)}개이고 1~4 여야 합니다.")
+        return item.ams_slots if len(item.ams_slots) == len(old) else item.ams_slots * len(old)
+    if info["printer"] != machine.name:
+        raise ValueError(f"'{info['name']}' 은 {info['printer']} 용으로 만들었습니다. {machine.name} 에서 쓸 색을 정해 ams_slots 를 넣으세요.")
+    if [loaded.get(s, (None, None))[1] for s in old] != info["colors"]:
+        raise ValueError(f"'{info['name']}' 을 만든 뒤 AMS 스풀이 바뀌었습니다. printer_status 를 보고 ams_slots 를 넣으세요.")
+    return old
+
+
+def build_bed(machine, name, items, supports=None, layer_height=None, infill_percent=None, walls=None):
+    """이미 만든 모델의 물체들을 골라 새 베드 하나로 슬라이싱한다. 원본은 그대로 둔다."""
+    loaded, pieces, names, infos = spools(printer.read_status(machine)), [], [], []
+    for item in items:
+        folder = model_folder(item.source_model_id)
+        info = json.loads((folder / "info.json").read_text(encoding="utf-8"))
+        if "ams_slots" not in info:
+            raise ValueError(f"'{info['name']}' 은 예전 버전에서 만들어 옮길 수 없습니다. 다시 만드세요.")
+        chosen = arrange.take(folder, item.objects, item_slots(machine, item, info, loaded))
+        pieces += chosen * item.copies
+        names += [info["name"]] * (len(chosen) * item.copies)
+        infos.append(info)
+        if len(pieces) > 200 or sum(len(m.faces) for p in pieces for m in p.values()) > importer.MAX_TRIANGLES:
+            raise ValueError("한 베드에 놓기에는 물체가 너무 많거나 세밀합니다. 베드를 나누세요.")
+    slots = sorted({slot for piece in pieces for slot in piece})
+    material, colors = slot_filaments(machine, slots)
+    old = [(float(i.get("layer_height", 0.2)), int(str(i.get("infill", 15)).rstrip("%")), int(i.get("walls", 2)), bool(i.get("supports"))) for i in infos]
+    warnings = []
+    if len(set(old)) > 1 and None in (supports, layer_height, infill_percent, walls):
+        warnings.append("원본들의 출력 설정이 달라, 따로 정하지 않은 값은 가장 곱고 튼튼한 쪽으로 맞췄습니다. 시간이 늘 수 있습니다.")
+    heights, infills, wall_counts, supported = zip(*old)
+    changes = process_changes(min(heights) if layer_height is None else layer_height, max(infills) if infill_percent is None else infill_percent,
+                              max(wall_counts) if walls is None else walls, any(supported) if supports is None else supports)
+    placed = arrange.pack(pieces, usable_bed(machine, len(slots)))
+    if placed is None:
+        raise ValueError(f"물체 {len(pieces)}개가 {machine.name} 의 한 베드에 다 들어가지 않습니다. 일부를 다른 베드로 나누세요.")
+    meshes = [trimesh.util.concatenate([p[slot] for p in placed if slot in p]) for slot in slots]
+    with work_lock:
+        return slice_meshes(machine, name, new_folder(), meshes, slots, material, colors, changes, warnings,
+                            names=[(n, arrange.bounds_of(p)) for n, p in zip(names, placed)],
+                            made_from=[{"from": i.source_model_id, "objects": i.objects or "all", "copies": i.copies} for i in items])
+
+
+def recent_models(count):
+    files = sorted(MODELS.glob("*/info.json"), key=lambda f: f.stat().st_mtime, reverse=True)[:count]
+    infos = [json.loads(f.read_text(encoding="utf-8")) for f in files]
+    keys = ("model_id", "name", "printer", "size_mm", "minutes", "grams", "material", "ams_slots", "colors")
+    return [{"made": time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime)), **{k: i[k] for k in keys if k in i},
+             "object_count": i.get("object_count")} for f, i in zip(files, infos)]
+
+
+def usable_bed(machine, color_count):
+    return machine.bed if color_count == 1 else (machine.bed[0] - TOWER_ZONE, *machine.bed[1:])
+
+
+def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes, warnings, names=(), **extra):
     whole = trimesh.util.concatenate(meshes)
     size = [round(float(v), 1) for v in whole.extents]
-    bed = machine.bed if len(meshes) == 1 else (machine.bed[0] - TOWER_ZONE, *machine.bed[1:])
+    bed = usable_bed(machine, len(meshes))
     if any(s > limit for s, limit in zip(size, bed)):
         raise ValueError(f"{machine.name} 베드보다 큽니다: {size} mm (이 색 수에서 최대 {bed})")
     if len(meshes) == 1:
         meshes[0].export(folder / "model.stl")
         slice_model(folder / "model.stl", machine, folder, changes, colors, material)
     else:
+        for i, mesh in enumerate(meshes, 1):  # 나중에 다른 베드로 옮길 때 쓴다
+            mesh.export(folder / f"part{i}.stl")
         slice_multicolor(meshes, machine, folder, colors, changes, material)
     with zipfile.ZipFile(folder / "model.gcode.3mf") as z:
         plate = ET.fromstring(z.read("Metadata/slice_info.config")).find("plate")
@@ -255,6 +345,9 @@ def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes
             "layer_height": changes["layer_height"], "infill": changes["sparse_infill_density"], "walls": changes["wall_loops"],
             "material": material, "separate_pieces_per_part": [int(m.body_count) for m in meshes],
             "watertight": all(m.is_watertight for m in meshes), "warnings": warnings[:10], **extra}
+    (folder / "info.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+    objects = arrange.describe(folder, names)
+    info.update(object_count=len(objects), objects=objects[:MAX_LISTED])
     (folder / "info.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
     return info, preview
 
@@ -327,6 +420,7 @@ async def create_model(printer_name: PrinterName, name: str, parts: list[Part], 
     단위는 mm, Z 가 위쪽이다. 바닥이 평평하고 서포트가 필요 없는 방향으로 눕혀 설계한다.
     벽은 1.2mm 이상, 끼워지는 부분은 0.2~0.4mm 여유를 둔다. 45도 넘게 뜬 부분이 불가피하면 supports=true.
     최대 크기는 printer_status 의 max_size_mm 이고, 여러 색이면 가로가 65mm 줄어든다.
+    몸통과 뚜껑처럼 따로 쓰는 물체는 각각 create_model 로 만들고 arrange_bed 로 한 베드에 모은다. 그래야 나중에 옮기기 쉽다.
     사용자에게는 돌려 볼 수 있는 3D 화면이 자동으로 뜬다.
     결과의 미리보기가 의도와 맞는지 확인하고 틀리면 고쳐서 다시 만든다.
     그다음 사용자에게 크기, 시간, 무게, 재질, 색을 알려주고 출력할지 묻는다."""
@@ -367,6 +461,32 @@ async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_s
     info, preview = await run(partial(build_file, supports=supports, layer_height=layer_height, infill_percent=infill_percent, walls=walls),
                               await run(pick, printer_name), name, file_id, ams_slot, scale, (rotate_x, rotate_y, rotate_z))
     return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
+
+
+@mcp.tool(title="Arrange objects on a bed", meta={"ui": {"resourceUri": MODEL_URI}},
+          annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+async def arrange_bed(printer_name: PrinterName, name: str, items: Annotated[list[BedItem], Field(min_length=1, max_length=20)],
+                      supports: bool | None = None, layer_height: Annotated[float, Field(ge=0.08, le=0.28)] | None = None,
+                      infill_percent: Annotated[int, Field(ge=0, le=100)] | None = None,
+                      walls: Annotated[int, Field(ge=1, le=10)] | None = None) -> list:
+    """이미 만든 모델의 물체들을 골라 새 베드(플레이트) 하나를 만들고 슬라이싱한다. 서로 겹치지 않게 자동으로 놓는다. 출력은 하지 않는다.
+    items 에는 그 베드에 놓을 것을 전부 적는다. 원본은 바뀌지 않고, 결과는 새 model_id 다.
+    - 물체를 새 베드로 빼기: 뺄 물체만으로 한 번, 남은 물체만으로 한 번, 두 번 부른다. 물체 번호는 결과나 show_model 의 objects 에 있다.
+    - 베드에 추가: 그 베드의 model_id 와 추가할 모델을 함께 적는다. 빼기: 남길 물체 번호만 적는다. 개수: copies.
+    - 다른 프린터로 옮기거나 색을 바꾸려면 ams_slots 를 적는다.
+    층 높이, 속 채움, 벽, 서포트는 비워 두면 원본을 따른다. 한 베드에는 한 재질, 최대 4색이다.
+    색이 다른 물체는 베드를 나누면 색 교체로 버리는 필라멘트가 준다.
+    위에서 볼 때 겹치거나 맞닿은 조각은 한 물체로 본다. 나눠지지 않으면 create_model 로 따로 만든다.
+    결과를 확인하고 베드의 구성, 시간, 무게, warnings 를 알려준 다음 출력할지 묻는다."""
+    info, preview = await run(build_bed, await run(pick, printer_name), name, items, supports, layer_height, infill_percent, walls)
+    return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
+
+
+@mcp.tool(title="Recent models", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def list_models(count: Annotated[int, Field(ge=1, le=50)] = 15) -> dict:
+    """전에 만든 모델과 베드를 최근 것부터 보여준다. 다른 대화에서 만든 것도 나온다. 사용자가 예전에 만든 것을 다시 출력하거나
+    베드에 추가하려는데 model_id 를 모를 때 쓴다. 보기는 show_model, 출력은 start_print 다."""
+    return {"models": await run(recent_models, count)}
 
 
 @mcp.tool(title="User guide", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))

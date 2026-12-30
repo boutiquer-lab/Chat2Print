@@ -26,6 +26,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from PIL import Image as PngImage
 
+import arrange
 import importer
 import live
 import machines
@@ -263,6 +264,57 @@ class McpTest(unittest.TestCase):
 
     def test_petg_p1s(self):
         self.petg("P1S")
+
+    def bed(self, *items, printer_name="A2L", **extra):
+        return self.call("arrange_bed", printer_name=printer_name, name="베드", items=[dict(zip(("source_model_id", "objects", "copies", "ams_slots"), i)) for i in items], **extra)
+
+    def volume(self, info):
+        return sum(m.volume for m in arrange.load_parts(mcp_server.MODELS / info["model_id"])[1])
+
+    def test_arrange_beds(self):
+        """몸통과 뚜껑을 나누고, 다른 모델을 더하고, 개수를 늘린다."""
+        pair = self.info(self.make((1, "cube([60,40,20]); translate([80,0,0]) cube([60,40,3]);"), walls=4, supports=True))
+        self.assertEqual([o["size_mm"] for o in pair["objects"]], [[60, 40, 20], [60, 40, 3]])
+        lid = self.info(self.bed((pair["model_id"], [2])))
+        self.assertEqual((lid["size_mm"], lid["object_count"], lid["walls"], lid["supports"]), ([60, 40, 3], 1, "4", True))
+        self.assertNotEqual(lid["model_id"], pair["model_id"])
+        ring = self.info(self.make((1, "difference(){cylinder(h=5,r=10);translate([0,0,-1])cylinder(h=9,r=6);}")))
+        full = self.info(self.bed((pair["model_id"], [1]), (ring["model_id"], None, 3)))
+        self.assertEqual((full["object_count"], sorted(o["name"] for o in full["objects"])), (4, ["시험"] * 4))
+        self.assertAlmostEqual(self.volume(full), 60 * 40 * 20 + 3 * self.volume(ring), delta=5)
+        self.assertEqual((full["walls"], len(full["warnings"])), ("4", 1))
+        again = self.info(self.bed((full["model_id"], [1, 2, 3]), infill_percent=30))  # 모은 베드에서 하나를 뺀다
+        self.assertEqual((again["object_count"], again["infill"]), (3, "30%"))
+        self.assertFalse(self.call("start_print", model_id=again["model_id"], bed_is_clear=True).is_error)
+        listed = json.loads(self.call("list_models", count=2).content[0].text)["models"]
+        self.assertEqual(listed[0]["model_id"], again["model_id"])
+        self.assertEqual(len(self.call("show_model", model_id=pair["model_id"]).content[0].text.split('"number"')), 3)
+        for item, reason in (((pair["model_id"], [3]), "3번 물체가 없습니다"), ((ring["model_id"], None, 50, [9]), "ams_slots"),
+                             ((pair["model_id"], [1], 50), "다 들어가지 않습니다"), (("00000000",), "없는 model_id")):
+            self.assertIn(reason, self.bed(item).content[0].text)
+        self.assertIn("A2L 용으로", self.bed((ring["model_id"],), printer_name="P1S").content[0].text)
+        self.assertEqual(self.info(self.bed((ring["model_id"], None, 1, [3]), printer_name="P1S"))["ams_slots"], [3])
+
+    def test_arrange_two_colors(self):
+        """색이 다른 모델을 한 베드에 모아도 색이 유지되고 색 교체 탑과 겹치지 않는다."""
+        full = copy.deepcopy(READY)
+        full["ams"]["ams"][0]["tray"][1].update(tray_type="PLA")
+        self.fakes["read_status"].return_value = full
+        sign = self.info(self.make((2, "cube([60,30,2]);"), (1, "translate([5,5,2]) cube([5,20,0.6]); translate([15,5,2]) cube([5,20,0.6]);"), printer_name="P1S"))
+        self.assertEqual((sign["object_count"], sign["objects"][0]["ams_slots"]), (1, [2, 1]))  # 글자는 판과 함께 움직인다
+        box = self.info(self.make((1, "cube([80,80,2]);"), printer_name="P1S"))
+        both = self.info(self.bed((sign["model_id"], None, 2), (box["model_id"], None, 3), printer_name="P1S"))
+        self.assertEqual((both["ams_slots"], both["object_count"], both["colors"]), ([1, 2], 5, [sign["colors"][1], sign["colors"][0]]))
+        self.assertAlmostEqual(self.volume(both), 2 * self.volume(sign) + 3 * self.volume(box), delta=5)
+        with zipfile.ZipFile(mcp_server.MODELS / both["model_id"] / "model.gcode.3mf") as z:
+            tower, model = self.lanes(z.read("Metadata/plate_1.gcode").decode())
+        self.assertLess(max(tower), min(model))
+        one = self.info(self.bed((sign["model_id"], None, 1, [2]), printer_name="P1S"))
+        self.assertEqual((one["ams_slots"], one["color_changes"]), ([2], 0))
+        changed = copy.deepcopy(full)
+        changed["ams"]["ams"][0]["tray"][0]["tray_color"] = "FFFFFFFF"
+        self.fakes["read_status"].return_value = changed
+        self.assertIn("바뀌었습니다", self.bed((box["model_id"],), printer_name="P1S").content[0].text)
 
     def test_bad_designs(self):
         for code, reason in (('import("C:/secret.stl");', "쓸 수 없습니다"), ("include <x.scad>", "쓸 수 없습니다"),
