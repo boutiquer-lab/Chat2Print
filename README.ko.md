@@ -17,7 +17,15 @@
 
 ## 준비물
 - 늘 켜 두는 윈도우 10 또는 11 PC (프린터와 같은 네트워크)
-- AMS, 0.4mm 노즐, PLA나 PETG를 쓰는 **Bambu Lab P1S 또는 A2L**. 다른 기종과 재질은 아직 지원하지 않습니다. PETG는 새로 추가한 기능으로 Bambu Studio의 일반 PETG 설정을 씁니다. 아직 실제 출력으로 시험하지 않았으니 작은 물건부터 해보세요.
+- AMS, 0.4mm 노즐, PLA나 PETG를 쓰는 Bambu Lab 프린터
+
+  | 프린터 | 상태 |
+  |---|---|
+  | **P1S, A2L** | 실제 프린터로 확인함 |
+  | **X1C, P1P, A1, A1 mini** | 시험 중: 슬라이싱만 확인했고 실제 출력은 해보지 않았습니다. X1C는 카메라가 아직 안 됩니다. |
+
+  시험 중인 기종을 갖고 계시면 작은 물건으로 곁에서 지켜보며 해보시고 [결과를 알려주세요](https://github.com/boutiquer-lab/Chat2Print/issues). 접속 코드, 시리얼 번호, `data` 폴더는 절대 올리지 마세요.
+- PETG는 새로 추가한 기능으로 Bambu Studio의 일반 PETG 설정을 씁니다. 아직 실제 출력으로 시험하지 않았으니 작은 물건부터 해보세요.
 - [Bambu Studio](https://bambulab.com/en/download/studio)와 [Tailscale](https://tailscale.com/download) (Tailscale은 로그인까지)
 - 사용자 지정 커넥터(MCP)를 쓸 수 있는 Claude 또는 ChatGPT 요금제
 
@@ -29,6 +37,8 @@
 5. 채팅에서 "프린터 상태 알려줘"라고 해보세요.
 
 업데이트하려면 새 버전을 같은 폴더에 덮어쓰고 install.bat을 다시 실행합니다. 제거하려면 uninstall.bat을 실행합니다.
+
+<img src="docs/settings-ko.png" width="560" alt="프린터 두 대가 등록된 설정 화면">
 
 ## 쓰기 전에 알아두세요
 - **개발자 모드를 켜면 그 프린터에서 Bambu 클라우드와 Bambu Handy 앱을 쓸 수 없습니다.** 같은 네트워크에서 접속 코드를 아는 사람은 프린터를 조종할 수 있습니다.

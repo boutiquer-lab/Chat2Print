@@ -4,6 +4,6 @@
 cd "$(dirname "$0")"; export PYTHONIOENCODING=utf-8 L=$(mktemp -d) PY="${1:-../runtime/python/python.exe}"
 "$PY" -c "import support; support.presets()" || exit 1
 ("$PY" -m unittest test_printer test_monitor test_login test_toolpath test_languages > "$L/fast" 2>&1; echo "fast: $(grep -E '^(OK|FAILED)' "$L/fast")") &
-grep -oE 'def test_\w+' test_mcp.py | cut -c5- | xargs -P 3 -I{} sh -c '"$PY" -m unittest test_mcp.McpTest.{} > "$L/{}" 2>&1; echo "{}: $(grep -E "^(OK|FAILED)" "$L/{}")"'
+grep -oE 'def test_\w+' test_mcp.py | cut -c5- | xargs -P 4 -I{} sh -c '"$PY" -m unittest test_mcp.McpTest.{} > "$L/{}" 2>&1; echo "{}: $(grep -E "^(OK|FAILED)" "$L/{}")"'
 wait
 if grep -LE '^OK' "$L"/* | grep -q .; then grep -hE -B12 '^\w*(Error|Exception)\b' $(grep -LE '^OK' "$L"/*); exit 1; fi

@@ -15,6 +15,8 @@ from pathlib import Path
 
 import paho.mqtt.client as mqtt
 
+from machines import MODELS
+
 
 def tls_context(machine):
     """처음 확인한 이 프린터의 인증서와 정확히 같을 때만 접속 코드를 보낸다."""
@@ -230,6 +232,8 @@ def read_exact(stream, size):
 
 def camera_frames(machine):
     """내장 카메라가 보내는 JPEG 를 차례로 돌려준다 (P1S 약 1.2초, A2L 약 2.5초 간격)."""
+    if not MODELS[machine.kind].camera:
+        raise ConnectionError("이 기종의 카메라는 아직 지원하지 않습니다")
     login = struct.pack("<4I", 0x40, 0x3000, 0, 0) + b"bblp".ljust(32, b"\0") + machine.code.encode().ljust(32, b"\0")
     with socket.create_connection((machine.ip, 6000), 5) as raw, tls_context(machine).wrap_socket(raw) as link:
         link.settimeout(10)

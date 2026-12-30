@@ -87,7 +87,7 @@ def make_settings(login, public_host, summarize, port=PORT, cameras=None):
                              "problem": monitor.problems.get(machine.name), **({"status": summarize(status)} if status else {})})
         return JSONResponse({"address": login.resource, "public_ok": public["ok"], "requests": login.requests(),
                              "connections": login.connections(), "printers": printers, "events": list(monitor.events),
-                             "models": list(machines.MODELS), "ntfy": settings["ntfy"],
+                             "models": [{"name": name, "tested": model.tested} for name, model in machines.MODELS.items()], "ntfy": settings["ntfy"],
                              "ntfy_topic": monitor.topic() if settings["ntfy"] else None})
 
     async def disconnect(request):

@@ -17,7 +17,15 @@
 
 ## 必要なもの
 - 常に電源を入れておく Windows 10 または 11 の PC (プリンターと同じネットワーク)
-- AMS、0.4mm ノズル、PLA または PETG を使う **Bambu Lab P1S または A2L**。ほかの機種と素材にはまだ対応していません。PETG は新しく追加した機能で、Bambu Studio の汎用 PETG 設定を使います。実際の印刷ではまだ試していないため、小さな物から始めてください。
+- AMS、0.4mm ノズル、PLA または PETG を使う Bambu Lab プリンター
+
+  | プリンター | 状態 |
+  |---|---|
+  | **P1S、A2L** | 実機で確認済み |
+  | **X1C、P1P、A1、A1 mini** | 試験中: スライスのみ確認済みで、実際の印刷はまだ試していません。X1C のカメラにはまだ対応していません。 |
+
+  試験中の機種をお持ちの方は、小さな物から、そばで見守りながら試して[結果を教えてください](https://github.com/boutiquer-lab/Chat2Print/issues)。アクセスコード、シリアル番号、`data` フォルダーは絶対に投稿しないでください。
+- PETG は新しく追加した機能で、Bambu Studio の汎用 PETG 設定を使います。実際の印刷ではまだ試していないため、小さな物から始めてください。
 - [Bambu Studio](https://bambulab.com/en/download/studio) と [Tailscale](https://tailscale.com/download) (Tailscale はログインまで)
 - カスタムコネクター (MCP) を使える Claude または ChatGPT のプラン
 
@@ -29,6 +37,8 @@
 5. チャットで「プリンターの状態を教えて」と聞いてみてください。
 
 更新するには、新しいバージョンを同じフォルダーに上書きして install.bat をもう一度実行します。削除するには uninstall.bat を実行します。
+
+<img src="docs/settings-ja.png" width="560" alt="2 台のプリンターを登録した設定画面">
 
 ## 使う前に
 - **開発者モードにすると、そのプリンターでは Bambu クラウドと Bambu Handy アプリが使えなくなります。** 同じネットワークでアクセスコードを知っている人はプリンターを操作できます。

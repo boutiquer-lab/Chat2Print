@@ -17,7 +17,15 @@ Describe an object in **Claude** or **ChatGPT**, check it in 3D inside the chat,
 
 ## What you need
 - A Windows 10 or 11 PC that stays on, on the same network as the printer
-- A **Bambu Lab P1S or A2L** with an AMS, a 0.4 mm nozzle, and PLA or PETG. Other models and materials are not supported yet. PETG is new and uses the generic PETG profile from Bambu Studio; it has not been test-printed yet, so start with something small.
+- A Bambu Lab printer with an AMS, a 0.4 mm nozzle, and PLA or PETG:
+
+  | Printer | Status |
+  |---|---|
+  | **P1S, A2L** | Tested on real printers |
+  | **X1C, P1P, A1, A1 mini** | Experimental: slicing is tested, printing is not. No camera on the X1C yet. |
+
+  Own one of the experimental printers? Start with something small, stay next to it, and [tell us how it went](https://github.com/boutiquer-lab/Chat2Print/issues). Never post access codes, serial numbers or your `data` folder.
+- PETG is new and uses the generic PETG profile from Bambu Studio; it has not been test-printed yet, so start with something small.
 - [Bambu Studio](https://bambulab.com/en/download/studio) and [Tailscale](https://tailscale.com/download), installed and signed in where needed
 - A Claude or ChatGPT plan that allows custom connectors (MCP)
 
@@ -29,6 +37,8 @@ Describe an object in **Claude** or **ChatGPT**, check it in 3D inside the chat,
 5. In the chat, ask: *"What is my printer's status?"*
 
 To update, download the new version over the same folder and run install.bat again. To remove it, run uninstall.bat.
+
+<img src="docs/settings-en.png" width="560" alt="The settings page with two printers">
 
 ## Before you use it
 - **Developer Mode turns off Bambu Cloud and the Bambu Handy app** for that printer. Anyone on your network who has the access code can control it.
@@ -42,7 +52,7 @@ This is a hobby project, provided **without any warranty**. It is not affiliated
 ## For developers
 Python 3.13. `app.py` runs the MCP server (127.0.0.1:8766) and the settings page (127.0.0.1:8767); `service.py` wraps it as a Windows service. Printer settings are read from the installed Bambu Studio and are not included here. Run every test with `sh tests/run_tests.sh`; nothing is sent to a printer. Code comments and the instructions given to the AI are in Korean.
 
-To add a printer model, add it to `MODELS` in `machines.py` and test it on the real machine.
+To add a printer model, add it to `MODELS` in `machines.py`. Set `tested=True` only after printing on the real machine.
 
 ## Support
 Chat2Print is free. A way to buy the author a coffee will be added here.

@@ -18,7 +18,7 @@ config.save(printers={"A2L": {"model": "A2L", "ip": "192.0.2.1", "serial": "TEST
                       "P1S": {"model": "P1S", "ip": "192.0.2.2", "serial": "TEST000000P1S"}})
 
 import flatten_presets  # noqa: E402
-from machines import MACHINES  # noqa: E402
+from machines import MODELS  # noqa: E402
 
 (folder / "printers").mkdir()
 cache = ROOT / "tests" / ".presets"          # 프리셋 만들기는 느려서 한 번만 한다
@@ -27,7 +27,7 @@ if cache.exists():
 
 
 def presets():
-    for kind in ("A2L", "P1S"):
+    for kind in MODELS:
         flatten_presets.prepare(kind)
     if {f.name for f in cache.rglob("*.json")} != {f.name for f in (folder / "presets").rglob("*.json")}:
         shutil.copytree(folder / "presets", cache, dirs_exist_ok=True)

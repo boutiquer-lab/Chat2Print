@@ -1,4 +1,6 @@
 {
+"시험 중": ["experimental", "試験中"],
+"이 기종의 카메라는 아직 지원하지 않습니다": ["This model's camera is not supported yet", "この機種のカメラにはまだ対応していません"],
 "바깥 주소도 닫으려면 명령 창에서 tailscale funnel reset 을 실행하세요. 다른 용도로 쓰는 Funnel 도 함께 닫힙니다.": ["To close the public address too, run: tailscale funnel reset (this also closes Funnels you use for other things).", "公開アドレスも閉じるには tailscale funnel reset を実行してください。ほかの用途の Funnel も一緒に閉じます。"],
 "Funnel 을 열지 못했습니다. 위 안내대로 허용한 뒤 다시 실행하세요.": ["Could not open Funnel. Allow it as described above, then run this again.", "Funnel を開けませんでした。上の案内に従って許可してから、もう一度実行してください。"],
 "AI 가 접속할 주소를 엽니다. 링크가 나오면 브라우저에서 열어 Funnel 을 허용하세요.": ["Opening the address the AI connects to. If a link appears, open it in a browser and allow Funnel.", "AI が接続するアドレスを開きます。リンクが表示されたら、ブラウザーで開いて Funnel を許可してください。"],

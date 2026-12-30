@@ -32,7 +32,7 @@ import languages
 import printer
 from auth import SCOPE, Login
 from live import LiveCamera
-from machines import MACHINES, pick
+from machines import MACHINES, MODELS as MODEL_TABLE, pick
 import toolpath
 from slice import ROOT, TOWER_ZONE, process_changes, slice_model, slice_multicolor
 
@@ -43,8 +43,8 @@ PrinterName = Annotated[str, Field(description="printer_status 에 나온 프린
 work_lock = threading.Lock()   # 슬라이서는 한 번에 하나
 print_lock = threading.Lock()
 
-LIVE_URI = "ui://printer/live-1.html"  # 화면을 고치면 번호를 올린다 (대화 앱이 이전 화면을 기억할 수 있다)
-MODEL_URI = "ui://printer/model-1.html"
+LIVE_URI = "ui://printer/live-2.html"  # 화면을 고치면 번호를 올린다 (대화 앱이 이전 화면을 기억할 수 있다)
+MODEL_URI = "ui://printer/model-2.html"
 
 
 class Cameras(dict):
@@ -132,6 +132,7 @@ mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, aut
    지금 물린 스풀을 우리말 색 이름과 남은 양으로 보여주고 고르게 한다. PLA 와 PETG 를 쓸 수 있고,
    재질은 고른 슬롯의 스풀을 따라 자동으로 정해진다. 한 물건에 두 재질을 섞을 수 없다. PETG 는 열과 충격에 강해 생활용품에 좋다.
 2. create_model 로 만든다. 여러 색이면 색마다 part 를 나눈다(최대 4색).
+   tested_model 이 false 인 프린터는 아직 실제로 시험하지 않은 기종이다. 첫 출력 전에 그렇게 알리고, 작은 물건으로 시작해 곁에서 지켜보라고 한다.
 3. 미리보기, 크기, 시간, 무게를 보여주고 출력할지, 베드가 비었는지 묻는다.
    사용자가 3D 파일(STL, 3MF, OBJ)을 갖고 있으면 OpenSCAD 로 다시 그리지 말고 원본을 쓴다:
    ChatGPT 에서 첨부했으면 receive_file, 그 밖에는 get_upload_link 로 링크를 준 다음 import_model.
@@ -273,7 +274,7 @@ def all_status():
     result = {}
     for machine in list(MACHINES.values()):  # 한 대가 꺼져 있어도 다른 한 대는 보여준다
         try:
-            result[machine.name] = {"model": machine.kind, "max_size_mm": machine.bed, **summarize_status(printer.read_status(machine))}
+            result[machine.name] = {"model": machine.kind, "tested_model": MODEL_TABLE[machine.kind].tested, "max_size_mm": machine.bed, **summarize_status(printer.read_status(machine))}
         except Exception as error:
             result[machine.name] = {"unavailable": str(error) or type(error).__name__}
     if not result:

@@ -28,6 +28,7 @@ from PIL import Image as PngImage
 
 import importer
 import live
+import machines
 import mcp_server
 import printer
 from machines import MACHINES
@@ -104,6 +105,19 @@ class McpTest(unittest.TestCase):
         self.assertFalse(self.call("start_print", model_id=info["model_id"], bed_is_clear=True).is_error)
         self.fakes["start_print"].assert_called_once()
 
+    def lanes(self, code):
+        """색 교체 탑과 물체가 실제로 압출된 X 좌표들."""
+        feature, tower, model, x = "", [], [], 0.0
+        for line in code.split("; EXECUTABLE_BLOCK_START")[-1].splitlines():
+            if line.startswith("; FEATURE:"):
+                feature = line
+            if re.match(r"\s*G[0-3]\s", line):
+                axis = dict(re.findall(r"([XYE])(-?[\d.]+)", line.split(";")[0]))
+                x = float(axis.get("X", x))
+                if float(axis.get("E", 0)) > 0 and len(axis) > 1 and feature and "Custom" not in feature:
+                    (tower if "Prime tower" in feature else model).append(x)
+        return tower, model
+
     def four_colors(self, printer_name):
         full = copy.deepcopy(READY)
         full["ams"]["ams"][0]["tray"] = [{"id": str(i), "tray_type": "PLA", "tray_color": c + "FF"}
@@ -122,15 +136,7 @@ class McpTest(unittest.TestCase):
         with zipfile.ZipFile(package) as z:
             code = z.read("Metadata/plate_1.gcode").decode()
             self.assertEqual(json.loads(z.read("Metadata/project_settings.config"))["enable_prime_tower"], "1")
-        feature, tower, model, x = "", [], [], 0.0
-        for line in code.split("; EXECUTABLE_BLOCK_START")[-1].splitlines():
-            if line.startswith("; FEATURE:"):
-                feature = line
-            if re.match(r"\s*G[0-3]\s", line):
-                axis = dict(re.findall(r"([XYE])(-?[\d.]+)", line.split(";")[0]))
-                x = float(axis.get("X", x))
-                if float(axis.get("E", 0)) > 0 and len(axis) > 1 and feature and "Custom" not in feature:
-                    (tower if "Prime tower" in feature else model).append(x)
+        tower, model = self.lanes(code)
         self.assertTrue(tower)
         print(printer_name, "탑 X", min(tower), max(tower), "물체 X", min(model), max(model), info["minutes"], "분", info["grams"], "g")
         self.assertLess(max(tower), min(model))
@@ -194,8 +200,8 @@ class McpTest(unittest.TestCase):
                                         enumerate((("PLA", "D02020"), ("PETG", "2040E0"), ("PETG", "FFFFFF")))]
         self.fakes["read_status"].return_value = two
         base, top = "cube([20,20,2]);", "translate([5,5,2]) cube([10,10,1]);"
-        for parts, material, slots, nozzle, bed in (([(1, base)], "PLA", [1], 220, (55, 65)), ([(2, base)], "PETG", [2], 255, (70, 70)),
-                                                   ([(3, base), (2, top)], "PETG", [3, 2], 255, (70, 70))):
+        for parts, material, slots, nozzle, bed in (([(1, base)], "PLA", [1], 220, (55, 65)), ([(2, base)], "PETG", [2], 255, (70, 80)),
+                                                   ([(3, base), (2, top)], "PETG", [3, 2], 255, (70, 80))):
             info = self.info(self.make(*parts, printer_name=printer_name))
             self.assertEqual(info["material"], material)
             package = mcp_server.MODELS / info["model_id"] / "model.gcode.3mf"
@@ -207,7 +213,10 @@ class McpTest(unittest.TestCase):
             heats = {int(t) for t in re.findall(r"^\s*M10[49] S(\d+)", body, re.M)}
             self.assertIn(nozzle, heats, heats)
             beds = [int(t) for t in re.findall(r"^\s*M1[49]0 S(\d+)", body, re.M) if int(t)]
-            self.assertTrue(beds and bed[0] <= max(beds) <= bed[1], beds)
+            preset = json.loads((MACHINES[printer_name].presets / f"filament-{material}.json").read_text(encoding="utf-8"))  # Bambu Studio 의 값
+            official = {int(preset[key][0]) for key in ("textured_plate_temp", "textured_plate_temp_initial_layer")}
+            self.assertTrue(official <= set(beds), (beds, official))
+            self.assertTrue(bed[0] <= max(beds) <= bed[1], beds)
             command = printer.print_command(MACHINES[printer_name], package, "x", slots, two)["print"]
             self.assertEqual(command["ams_mapping"], [slot - 1 for slot in slots])
             swapped = copy.deepcopy(two)  # 슬라이싱한 뒤 다른 재질로 바꾸면 거부한다
@@ -215,6 +224,39 @@ class McpTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 printer.print_command(MACHINES[printer_name], package, "x", slots, swapped)
         self.assertIn("섞을 수 없습니다", self.make((1, base), (2, top), printer_name=printer_name).content[0].text)
+
+    def experimental(self, kind):
+        """시험 중인 기종: 실제 프린터 없이 확인할 수 있는 슬라이싱, 색 교체 탑 위치, 출력 명령까지 본다."""
+        machine = machines.Machine(kind, kind, "192.0.2.9", "TEST0000000X")
+        with mock.patch.dict(MACHINES, {kind: machine}):
+            self.petg(kind)
+            two = copy.deepcopy(READY)
+            two["ams"]["ams"][0]["tray"][1]["tray_type"] = "PLA"
+            self.fakes["read_status"].return_value = two
+            wide, deep = machine.bed[0] - 65, machine.bed[1]
+            info = self.info(self.make((1, f"cube([{wide},{deep},0.6]);"), (2, "translate([5,5,0.6]) cube([20,20,0.6]);"), printer_name=kind))
+            with zipfile.ZipFile(mcp_server.MODELS / info["model_id"] / "model.gcode.3mf") as z:
+                code = z.read("Metadata/plate_1.gcode").decode()
+                settings = json.loads(z.read("Metadata/project_settings.config"))
+            tower, model = self.lanes(code)
+            self.assertLess(max(tower), min(model))
+            width = float(settings["printable_area"][2].split("x")[0])
+            self.assertTrue(0 <= min(tower) and max(model) <= width, (min(tower), max(model)))
+            self.assertTrue(self.make((1, f"cube([{machine.bed[0] + 1},5,5]);"), printer_name=kind).is_error)
+
+    def test_experimental_x1c(self):
+        self.experimental("X1C")
+        with self.assertRaisesRegex(ConnectionError, "지원하지 않습니다"):
+            next(printer.camera_frames(machines.Machine("X1C", "X1C", "192.0.2.9", "T")))
+
+    def test_experimental_p1p(self):
+        self.experimental("P1P")
+
+    def test_experimental_a1(self):
+        self.experimental("A1")
+
+    def test_experimental_a1_mini(self):
+        self.experimental("A1 mini")
 
     def test_petg_a2l(self):
         self.petg("A2L")
