@@ -3,6 +3,8 @@
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
 $root = $PSScriptRoot; $env:PYTHONNOUSERSITE = '1'  # ignore packages the user installed elsewhere
+# The service runs under its own account, which cannot see personal folders (Downloads, Desktop, Documents, OneDrive)
+if ("$root\".StartsWith("$env:USERPROFILE\", 'OrdinalIgnoreCase')) { exit 2 }
 function Get-Package($Url, $Sha256, $Target, $Inner) {
     if (Test-Path $Target) { return }
     Write-Host " Downloading $(Split-Path $Url -Leaf) ..."

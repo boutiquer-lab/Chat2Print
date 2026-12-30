@@ -23,7 +23,7 @@ Describe an object in **Claude** or **ChatGPT**, check it in 3D inside the chat,
 
 ## Set up
 1. On the printer, open the network settings and turn on **LAN Only**, then **Developer Mode**. Do this while nothing is printing.
-2. Download this project (**Code → Download ZIP**), extract it to a folder you will keep, such as `C:\Chat2Print`, and run **install.bat**. It downloads about 200 MB the first time.
+2. Download this project (**Code → Download ZIP**), extract it to `C:\Chat2Print` (not Downloads, Desktop or Documents; the service cannot read those), and run **install.bat**. It downloads about 200 MB the first time.
 3. Click the new icon near the clock. Under **Add a printer**, enter the IP address and access code shown on the printer.
 4. Copy the address from the settings page and add it as a custom connector in Claude or ChatGPT, using OAuth. Enter the 6-digit code from the settings page when asked.
 5. In the chat, ask: *"What is my printer's status?"*
