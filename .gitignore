@@ -1,0 +1,12 @@
+# secrets, settings and logs
+data/
+# designs and uploads
+models_ai/
+# downloaded by install.bat
+runtime/
+tools/
+download-*/
+# generated from the user's own Bambu Studio by the tests
+tests/.presets/
+__pycache__/
+.venv/

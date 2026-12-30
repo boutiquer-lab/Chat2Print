@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>슬라이싱 3D 보기</title>
+<style>
+:root{color-scheme:light dark}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.4 var(--font-sans,system-ui,sans-serif);color:var(--color-text-primary,CanvasText)}
+#view{position:relative;height:min(75vw,440px);background:#1b2024;border-radius:var(--border-radius-md,8px);overflow:hidden}
+canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+#cover{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;text-align:center;color:#fff;background:#1b2024cc}
+[hidden]{display:none!important}
+button{min-height:44px;padding:0 14px;border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:8px;background:none;color:inherit;font:inherit;font-weight:600;cursor:pointer}
+#cover button{background:#fff;color:#1b2024}
+:focus-visible{outline:3px solid #5aa9ff;outline-offset:2px}
+#slide{display:grid;grid-template-columns:44px 1fr 44px;gap:10px;align-items:center;margin-top:10px}#slide button{padding:0;font-size:1.25rem}
+input{width:100%;height:44px;margin:0;accent-color:#2f9e74}
+#text{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 12px;padding:4px 2px;font-variant-numeric:tabular-nums}
+#keys{display:flex;flex-wrap:wrap;gap:4px 14px;padding:4px 2px 8px;font-size:.9rem}#keys span{display:flex;align-items:center;gap:6px}#keys i{width:12px;height:12px;border-radius:3px;border:1px solid #8886}
+#tools{display:flex;flex-wrap:wrap;gap:8px;padding-bottom:4px}
+.full #view{height:calc(100vh - 215px)}.full body{padding:8px}
+</style></head><body>
+<div id="view"><canvas id="canvas" tabindex="0" aria-label="슬라이싱 3D 화면. 화살표 키로 돌립니다."></canvas><div id="cover"><span id="message" role="status">모델을 기다리는 중…</span><button id="again" hidden>다시 시도</button></div></div>
+<div id="controls" hidden>
+<div id="slide"><button id="down" aria-label="한 층 아래">−</button><input id="layer" type="range" min="1" aria-label="보이는 층"><button id="up" aria-label="한 층 위">+</button></div>
+<div id="text"><strong id="where"></strong><span id="facts"></span></div>
+<div id="keys"></div>
+<div id="tools"><button id="paint"></button><button id="home">처음 시점</button><button id="full" hidden>크게 보기</button></div></div>
+<script>
+/*TRANSLATE*/
+setLanguage(navigator.language);
+const $ = id => document.getElementById(id), waiting = new Map();
+let nextId = 1, modelId = null, closed = false;
+const post = message => parent.postMessage({jsonrpc: "2.0", ...message}, "*");
+const request = (method, params) => new Promise((resolve, reject) => {
+  const id = nextId++, timer = setTimeout(() => { waiting.delete(id); reject(new Error("응답이 없습니다")); }, 60000);
+  waiting.set(id, {resolve, reject, timer});
+  post({id, method, params});
+});
+addEventListener("message", ({source, data}) => {
+  if (source !== parent || !data || data.jsonrpc !== "2.0") return;
+  if (!data.method) {
+    const call = waiting.get(data.id);
+    if (!call) return;
+    waiting.delete(data.id); clearTimeout(call.timer);
+    data.error ? call.reject(new Error(data.error.message || "오류")) : call.resolve(data.result);
+  } else if (data.method === "ui/notifications/tool-result") {
+    const text = (data.params?.content || []).filter(c => c.type === "text").map(c => c.text).join("\n");
+    const id = data.params?.structuredContent?.model_id || text.match(/"model_id":\s*"([0-9a-f]{8})"/)?.[1];
+    if (id) begin(id); else if (!modelId) cover(data.params?.isError ? "모델을 만들지 못했습니다" : "보여줄 모델이 없습니다");
+  } else if (data.method === "ui/notifications/tool-cancelled") { if (!modelId) cover("취소됐습니다");
+  } else if (data.method === "ui/notifications/host-context-changed") { theme(data.params);
+  } else if (data.method === "ui/resource-teardown") { closed = true; post({id: data.id, result: {}});
+  } else if (data.id !== undefined) post({id: data.id, result: {}});
+});
+function cover(text, button) { $("cover").hidden = !text; $("message").textContent = tr(String(text || "").replace(/^Error executing tool \w+: /, "")); $("again").hidden = !button; }
+
+// ---- 자료 받기 ----
+async function ask(args) {
+  const result = await request("tools/call", {name: "model_view_data", arguments: {model_id: modelId, ...args}});
+  const text = result.content?.find(c => c.type === "text")?.text || "";
+  if (result.isError) throw new Error(text || "자료를 받지 못했습니다");
+  return JSON.parse(text);
+}
+async function unpack(text) {
+  const bytes = Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  const plain = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer();
+  const [runs, points] = new Uint32Array(plain, 0, 2);
+  const column = (start, count) => new Uint16Array(plain, 8 + start * 2, count);
+  const layer = column(0, runs), size = column(runs, runs), look = column(runs * 2, runs), width = column(runs * 3, runs);
+  const dx = column(runs * 4, points), dy = column(runs * 4 + points, points);
+  // 선분 하나가 16바이트: x1 y1 x2 y2 위쪽높이 두께 (uint16), 폭 종류 (uint8 x2), 남는 자리
+  const count = points - runs, out = new ArrayBuffer(count * 16), u16 = new Uint16Array(out), u8 = new Uint8Array(out), starts = new Uint32Array(meta.z.length + 1);
+  let p = 0, s = 0, x = 0, y = 0;
+  for (let r = 0; r < runs; r++) {
+    const l = layer[r], kind = look[r] & 15, top = Math.round(meta.z[l] * 100);
+    // 층을 건너뛰며 남긴 벽은 그만큼 두껍게 그려야 틈이 보이지 않는다
+    const tall = Math.min(top, Math.round(meta.h[l] * 100) * (kind === 4 ? 1 : meta.step));
+    for (let k = 0; k < size[r]; k++, p++) {
+      const ox = x, oy = y; x = (x + dx[p]) & 65535; y = (y + dy[p]) & 65535;
+      if (!k) continue;
+      u16.set([ox, oy, x, y, top, tall], s * 8); u8[s * 16 + 12] = width[r]; u8[s * 16 + 13] = look[r]; s++;
+    }
+    starts[l + 1] = s;
+  }
+  for (let l = 1; l < starts.length; l++) starts[l] = Math.max(starts[l], starts[l - 1]);
+  return {data: out, count, starts};
+}
+
+// ---- 그리기 ----
+const VERTEX = `#version 300 es
+precision highp float;
+layout(location=0) in vec4 line; layout(location=1) in vec2 tall; layout(location=2) in vec2 look; layout(location=3) in vec3 corner;
+uniform mat4 camera; uniform vec3 colors[24]; uniform bool byTool; out vec3 tint; out vec2 edge; flat out int side; out vec3 normal;
+void main(){
+  vec2 a=line.xy*.01,b=line.zw*.01,d=b-a; float len=length(d); d=len>.0001?d/len:vec2(1,0); vec2 n=vec2(-d.y,d.x); float w=look.x*.005;
+  vec2 p=mix(a,b,corner.x)+d*w*(corner.x*2.-1.)*.8+n*w*corner.y;
+  float z=(tall.x-tall.y*(1.-corner.z))*.01; int kind=int(look.y)&15, tool=int(look.y)>>4;
+  side=gl_VertexID/6; normal=side==0?vec3(0,0,1):vec3(n*(side==1?1.:-1.),0); edge=vec2(corner.y,corner.z*2.-1.);
+  tint=kind==15?vec3(.30,.34,.37):byTool?colors[16+tool]:colors[kind]; gl_Position=camera*vec4(p,z,1);
+}`;
+const FRAGMENT = `#version 300 es
+precision highp float;
+in vec3 tint; in vec2 edge; flat in int side; in vec3 normal; uniform vec3 light; out vec4 color;
+void main(){
+  float e=side==0?edge.x:edge.y; float line=e*e*clamp(1.-fwidth(e)*1.2,0.,1.);
+  float shade=.52+.5*max(dot(normalize(normal),light),0.); color=vec4(tint*shade*(1.-.42*line),1);
+}`;
+const NAMES = ["바깥벽", "안쪽 벽", "속 채움", "꽉 찬 채움", "윗면·바닥면", "서포트·브림", "색 교체 탑", "다리·돌출"];
+const PAINT = ["#ff8a3d", "#ffd24a", "#c2453d", "#9a6bff", "#4fa3ff", "#35c48d", "#8d99a3", "#ff6fb5"];
+const rgb = hex => { const v = parseInt(/^#[0-9a-f]{6}/i.test(hex) ? hex.slice(1, 7) : "999999", 16); return [v >> 16 & 255, v >> 8 & 255, v & 255].map(c => c / 255); };
+// 아주 어두운 필라멘트도 형태가 보이도록 조금 밝힌다
+const visible = hex => rgb(hex).map(c => .12 + c * .88);
+let gl, program, at = {}, meta, base, plate, detail = null, byTool = false, queued = false, center, home, view = {};
+
+function setup() {
+  gl = $("canvas").getContext("webgl2", {antialias: true});
+  if (!gl) throw new Error("이 앱에서는 3D 를 그릴 수 없습니다. PC 의 Bambu Studio 로 여세요.");
+  program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) { const s = gl.createShader(type); gl.shaderSource(s, source); gl.compileShader(s); gl.attachShader(program, s); }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error("3D 화면을 준비하지 못했습니다");
+  gl.useProgram(program); gl.enable(gl.DEPTH_TEST); gl.clearColor(.106, .125, .141, 1);
+  for (const name of ["camera", "colors", "byTool", "light"]) at[name] = gl.getUniformLocation(program, name);
+  const quad = f => [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]].flatMap(([u, v]) => f(u, v));
+  const shape = new Float32Array([...quad((u, v) => [u, v * 2 - 1, 1]), ...quad((u, v) => [u, 1, v]), ...quad((u, v) => [u, -1, v])]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, shape, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 0, 0);
+  for (const i of [0, 1, 2]) { gl.enableVertexAttribArray(i); gl.vertexAttribDivisor(i, 1); }
+}
+function upload(mesh) { mesh.buffer = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer); gl.bufferData(gl.ARRAY_BUFFER, mesh.data, gl.STATIC_DRAW); return mesh; }
+function paintMesh(mesh, count) {
+  if (!count) return;
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
+  gl.vertexAttribPointer(0, 4, gl.UNSIGNED_SHORT, false, 16, 0); gl.vertexAttribPointer(1, 2, gl.UNSIGNED_SHORT, false, 16, 8); gl.vertexAttribPointer(2, 2, gl.UNSIGNED_BYTE, false, 16, 12);
+  gl.drawArraysInstanced(gl.TRIANGLES, 0, 18, count);
+}
+function makePlate() {
+  const [w, d] = meta.bed, lines = [], n = v => Math.round(v * 100);
+  for (let x = 0; x <= w; x += 50) lines.push([x, 0, x, d]); for (let y = 0; y <= d; y += 50) lines.push([0, y, w, y]);
+  lines.push([w, 0, w, d], [0, d, w, d]);
+  const data = new ArrayBuffer(lines.length * 16), u16 = new Uint16Array(data), u8 = new Uint8Array(data);
+  lines.forEach((l, i) => { u16.set([...l.map(n), 2, 2], i * 8); u8[i * 16 + 12] = 60; u8[i * 16 + 13] = 15; });
+  return {data, count: lines.length};
+}
+function frameModel() {
+  // 색 교체 탑은 빼고 물체에 화면을 맞춘다
+  const u16 = new Uint16Array(base.data), u8 = new Uint8Array(base.data); let lo = [1e9, 1e9], hi = [0, 0];
+  for (let pass = 0; pass < 2 && hi[0] === 0; pass++) for (let i = 0; i < base.count; i++) {
+    if (!pass && (u8[i * 16 + 13] & 15) === 6) continue;
+    for (const k of [0, 2]) for (const a of [0, 1]) { const v = u16[i * 8 + k + a] / 100; lo[a] = Math.min(lo[a], v); hi[a] = Math.max(hi[a], v); }
+  }
+  const z = meta.z.at(-1); center = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, z / 2];
+  home = {yaw: -.65, pitch: .62, away: Math.max(12, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], z) * 1.42)}; view = {...home};
+}
+function matrix(aspect) {
+  const {yaw, pitch, away} = view, cp = Math.cos(pitch), sp = Math.sin(pitch), sy = Math.sin(yaw), cy = Math.cos(yaw);
+  const back = [sy * cp, -cy * cp, sp], right = [cy, sy, 0], up = [-sy * sp, cy * sp, cp];
+  const eye = center.map((c, i) => c + back[i] * away), dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const f = 1 / Math.tan(.35) * Math.min(1, aspect), near = Math.max(.5, away * .02), far = away * 6 + 800, A = (far + near) / (near - far), B = 2 * far * near / (near - far);
+  const X = f / aspect, tx = -dot(right, eye), ty = -dot(up, eye), tz = -dot(back, eye);
+  return {m: [0, 1, 2].flatMap(i => [right[i] * X, up[i] * f, back[i] * A, -back[i]]).concat([tx * X, ty * f, tz * A + B, -tz]),
+    light: [0, 1, 2].map(i => back[i] * .55 + up[i] * .65 - right[i] * .52)};
+}
+function draw() { if (!queued && base && !closed) { queued = true; requestAnimationFrame(render); } }
+function render() {
+  queued = false; if (gl.isContextLost()) return;
+  const c = $("canvas"), ratio = Math.min(devicePixelRatio || 1, 2), w = Math.round(c.clientWidth * ratio), h = Math.round(c.clientHeight * ratio);
+  if (!w || !h) return;
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  gl.viewport(0, 0, w, h); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const {m, light} = matrix(w / h), size = Math.hypot(...light);
+  gl.uniformMatrix4fv(at.camera, false, m); gl.uniform3fv(at.light, light.map(v => v / size)); gl.uniform1i(at.byTool, byTool);
+  const n = +$("layer").value, sharp = detail && detail.layer === n;
+  paintMesh(plate, plate.count); paintMesh(base, base.starts[sharp ? n - 1 : n]);
+  if (sharp) paintMesh(detail, detail.count);
+}
+
+// ---- 조작 ----
+let timer = 0;
+function moved() {
+  const n = +$("layer").value, last = meta.z.length;
+  $("where").textContent = tr(`${n} / ${last}층 · 높이 ${meta.z[n - 1]}mm`); $("down").disabled = n <= 1; $("up").disabled = n >= last;
+  draw(); clearTimeout(timer);
+  if (n < last && detail?.layer !== n) timer = setTimeout(async () => {   // 막대가 멈추면 그 층의 속까지 받는다
+    try {
+      const got = await unpack2((await ask({layer: n - 1})).data);
+      if (+$("layer").value !== n || closed) return;
+      if (detail) gl.deleteBuffer(detail.buffer);
+      detail = upload(got); detail.layer = n; draw();
+    } catch { /* 겉모양은 그대로 보이므로 조용히 넘어간다 */ }
+  }, 180);
+}
+const unpack2 = async text => { const step = meta.step; meta.step = 1; try { return await unpack(text); } finally { meta.step = step; } };
+function legend() {
+  $("paint").textContent = tr(byTool ? "종류별 색으로" : "스풀 색으로");
+  const used = new Set(meta.kinds), items = byTool ? meta.colors.map((c, i) => [meta.colors.length > 1 ? `색 ${i + 1}` : "스풀 색", c]) : NAMES.map((n, i) => [n, PAINT[i], i]).filter(k => used.has(k[2]));
+  $("keys").replaceChildren(...items.map(([name, color]) => { const e = document.createElement("span"), i = document.createElement("i"); i.style.background = color; e.append(i, tr(name)); return e; }));
+}
+$("layer").oninput = moved;
+const nudge = d => { $("layer").value = +$("layer").value + d; moved(); };
+$("up").onclick = () => nudge(1); $("down").onclick = () => nudge(-1);
+$("paint").onclick = () => { byTool = !byTool; legend(); draw(); };
+$("home").onclick = () => { view = {...home}; frameless(); draw(); };
+let origin = null; const frameless = () => { if (origin) center = [...origin]; };
+const fingers = new Map(), canvas = $("canvas"), limit = () => { view.pitch = Math.min(1.55, Math.max(.03, view.pitch)); view.away = Math.min(home.away * 3, Math.max(home.away * .06, view.away)); };
+const spread = () => { const [a, b] = [...fingers.values()]; return {d: Math.hypot(a.x - b.x, a.y - b.y), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2}; };
+function pan(dx, dy) {
+  const k = view.away * .73 / canvas.clientHeight, sy = Math.sin(view.yaw), cy = Math.cos(view.yaw), sp = Math.sin(view.pitch), cp = Math.cos(view.pitch);
+  center = [center[0] - cy * dx * k - sy * sp * dy * k, center[1] - sy * dx * k + cy * sp * dy * k, center[2] + cp * dy * k];
+}
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, {x: e.clientX, y: e.clientY}); };
+canvas.onpointermove = e => {
+  const old = fingers.get(e.pointerId); if (!old || !home) return;
+  const before = fingers.size === 2 && spread(), dx = e.clientX - old.x, dy = e.clientY - old.y; fingers.set(e.pointerId, {x: e.clientX, y: e.clientY});
+  if (before) { const now = spread(); view.away *= before.d / Math.max(now.d, 1); pan(now.x - before.x, now.y - before.y); }
+  else if (e.buttons === 2 || e.shiftKey) pan(dx, dy);
+  else { view.yaw -= dx * .008; view.pitch += dy * .008; }
+  limit(); draw();
+};
+canvas.onpointerup = canvas.onpointercancel = e => fingers.delete(e.pointerId); canvas.oncontextmenu = e => e.preventDefault();
+// 대화를 스크롤하다 걸리지 않도록, 화면을 한 번 누른 뒤에만 휠로 확대한다
+canvas.addEventListener("wheel", e => { if (document.activeElement !== canvas || !home) return; e.preventDefault(); view.away *= Math.exp(e.deltaY * .0012); limit(); draw(); }, {passive: false});
+canvas.onkeydown = e => { const k = {ArrowLeft: ["yaw", -.1], ArrowRight: ["yaw", .1], ArrowUp: ["pitch", .1], ArrowDown: ["pitch", -.1]}[e.key]; if (!k || !home) return; e.preventDefault(); view[k[0]] += k[1]; limit(); draw(); };
+canvas.addEventListener("webglcontextlost", e => { e.preventDefault(); base = null; cover("화면이 꺼졌습니다", true); });
+
+async function begin(id) { if (modelId === id && base) return; modelId = id; await start(); }
+async function start() {
+  try {
+    cover("3D 를 준비하는 중… 큰 모델은 10초쯤 걸립니다");
+    if (!gl || gl.isContextLost()) { setup(); }
+    const first = await ask({}); meta = first;
+    const rest = await Promise.all(Array.from({length: first.pieces - 1}, (_, i) => ask({piece: i + 1})));
+    base = upload(await unpack([first, ...rest].map(r => r.data).join("")));
+    meta.kinds = [...new Set(Array.from({length: base.count}, (_, i) => new Uint8Array(base.data, i * 16 + 13, 1)[0] & 15)), 1, 2, 3]; detail = null;
+    plate = upload(makePlate()); frameModel(); origin = [...center];
+    byTool = meta.colors.length > 1; gl.uniform3fv(at.colors, [...PAINT.flatMap(rgb), ...Array(8).fill([.6, .6, .6]).flat(), ...Array.from({length: 8}, (_, i) => visible(meta.colors[i] || "#999999")).flat()]);
+    $("layer").max = meta.z.length; $("layer").value = meta.z.length; $("controls").hidden = false;
+    $("facts").textContent = `${meta.printer} · ${meta.size_mm.join(" × ")}mm · ${tr(meta.minutes >= 60 ? `${Math.floor(meta.minutes / 60)}시간 ${meta.minutes % 60}분` : `${meta.minutes}분`)} · ${meta.grams}g`;
+    legend(); cover(""); moved();
+  } catch (error) { cover(error.message, true); }
+}
+$("again").onclick = start;
+new ResizeObserver(() => { draw(); post({method: "ui/notifications/size-changed", params: {width: document.documentElement.scrollWidth, height: Math.ceil(document.body.getBoundingClientRect().height)}}); }).observe(document.body);
+addEventListener("resize", draw);
+function theme(context) {
+  if (context?.locale) setLanguage(context.locale);
+  if (context?.theme) document.documentElement.style.colorScheme = context.theme;
+  for (const [key, value] of Object.entries(context?.styles?.variables || {})) if (value) document.documentElement.style.setProperty(key, value);
+  if (context?.availableDisplayModes) $("full").hidden = !context.availableDisplayModes.includes("fullscreen");
+  if (context?.displayMode) { document.documentElement.classList.toggle("full", context.displayMode === "fullscreen"); $("full").textContent = tr(context.displayMode === "fullscreen" ? "작게 보기" : "크게 보기"); draw(); }
+}
+$("full").onclick = async () => {
+  const mode = document.documentElement.classList.contains("full") ? "inline" : "fullscreen";
+  try { theme({displayMode: (await request("ui/request-display-mode", {mode})).mode || mode}); } catch { $("full").hidden = true; }
+};
+request("ui/initialize", {protocolVersion: "2026-01-26", appInfo: {name: "printer-model", version: "1.0.0"},
+  appCapabilities: {availableDisplayModes: ["inline", "fullscreen"]}})
+  .then(result => { theme(result.hostContext); post({method: "ui/notifications/initialized"}); })
+  .catch(error => cover(error.message));
+</script></body></html>

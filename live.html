@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>프린터 실시간 화면</title>
+<style>
+:root{color-scheme:light dark}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.4 var(--font-sans,system-ui,sans-serif);color:var(--color-text-primary,CanvasText)}
+#view{position:relative;aspect-ratio:16/9;background:#15181b;border-radius:var(--border-radius-md,8px);overflow:hidden}
+#photo{width:100%;height:100%;object-fit:contain;display:block}
+#photo:not([src]){visibility:hidden}
+#cover{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;text-align:center;color:#fff;background:#15181bb8}
+#cover[hidden]{display:none}
+button{min-height:44px;padding:0 20px;border:0;border-radius:8px;background:#fff;color:#15181b;font:inherit;font-weight:600;cursor:pointer}
+button:focus-visible{outline:3px solid #5aa9ff;outline-offset:2px}
+#line{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 12px;padding:10px 2px 4px;font-variant-numeric:tabular-nums}
+#detail{color:var(--color-text-secondary,GrayText)}
+</style></head><body>
+<div id="view"><img id="photo" alt="프린터 카메라 화면"><div id="cover"><span id="message" role="status">카메라 연결 중…</span><button id="again" hidden>계속 보기</button></div></div>
+<div id="line"><strong id="state">프린터</strong><span id="detail"></span></div>
+<script>
+/*TRANSLATE*/
+setLanguage(navigator.language);
+const WATCH_MS = 5 * 60 * 1000, $ = id => document.getElementById(id), waiting = new Map();
+const STATES = {IDLE:"대기 중", PREPARE:"준비 중", SLICING:"준비 중", RUNNING:"출력 중", PAUSE:"일시정지", FINISH:"출력 완료", FAILED:"중단됨"};
+let nextId = 1, printerName = null, running = false, stamp = 0, closed = false;
+
+const post = message => parent.postMessage({jsonrpc: "2.0", ...message}, "*");
+const request = (method, params) => new Promise((resolve, reject) => {
+  const id = nextId++, timer = setTimeout(() => { waiting.delete(id); reject(new Error("응답이 없습니다")); }, 40000);
+  waiting.set(id, {resolve, reject, timer});
+  post({id, method, params});
+});
+addEventListener("message", ({source, data}) => {
+  if (source !== parent || !data || data.jsonrpc !== "2.0") return;
+  if (!data.method) {
+    const call = waiting.get(data.id);
+    if (!call) return;
+    waiting.delete(data.id); clearTimeout(call.timer);
+    data.error ? call.reject(new Error(data.error.message || "오류")) : call.resolve(data.result);
+  } else if (data.method === "ui/notifications/tool-input") {
+    begin(data.params?.arguments?.printer_name);
+  } else if (data.method === "ui/notifications/tool-result") {
+    const text = data.params?.content?.find(c => c.type === "text")?.text || "";
+    begin(data.params?.structuredContent?.printer || text.match(/"printer":\s*"(\w+)"/)?.[1]);
+  } else if (data.method === "ui/resource-teardown") {
+    closed = true; post({id: data.id, result: {}});
+  } else if (data.id !== undefined) {
+    post({id: data.id, result: {}});
+  }
+});
+
+function cover(text, button) {
+  $("cover").hidden = !text; $("message").textContent = tr(String(text || "").replace(/^Error executing tool \w+: /, "")); $("again").hidden = !button;
+}
+function begin(name) {
+  if (!name || printerName) return;
+  printerName = name; $("state").textContent = name; watch();
+}
+async function watch() {
+  if (running || closed) return;
+  running = true; cover("카메라 연결 중…");
+  const end = Date.now() + WATCH_MS;
+  let failures = 0;
+  while (!closed && Date.now() < end) {
+    if (document.hidden) { await new Promise(r => setTimeout(r, 1000)); continue; }
+    try {
+      const result = await request("tools/call", {name: "live_frame", arguments: {printer_name: printerName, after: stamp}});
+      const text = result.content.find(c => c.type === "text")?.text, image = result.content.find(c => c.type === "image");
+      if (result.isError || !image) throw new Error(text || "사진이 없습니다");
+      const info = JSON.parse(text);
+      stamp = info.stamp; failures = 0;
+      $("photo").src = `data:${image.mimeType};base64,${image.data}`;
+      $("state").textContent = `${printerName} · ${tr(STATES[info.state] || info.state)}`;
+      $("detail").textContent = ["RUNNING", "PAUSE", "PREPARE"].includes(info.state)
+        ? tr(`${info.percent}% · ${info.layer}층 · ${info.minutes_left}분 남음`) : "";
+      cover("");
+    } catch (error) {
+      if (++failures >= 3) { running = false; cover(error.message, true); return; }
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  running = false; cover("5분이 지나 멈췄습니다", true);
+}
+$("again").onclick = watch;
+
+new ResizeObserver(() => post({method: "ui/notifications/size-changed",
+  params: {width: document.documentElement.scrollWidth, height: Math.ceil(document.body.getBoundingClientRect().height)}})).observe(document.body);
+function theme(context) {
+  if (context?.locale) setLanguage(context.locale);
+  if (context?.theme) document.documentElement.style.colorScheme = context.theme;
+  for (const [key, value] of Object.entries(context?.styles?.variables || {})) if (value) document.documentElement.style.setProperty(key, value);
+}
+request("ui/initialize", {protocolVersion: "2026-01-26", appInfo: {name: "printer-live", version: "1.0.0"},
+  appCapabilities: {availableDisplayModes: ["inline"]}})
+  .then(result => { theme(result.hostContext); post({method: "ui/notifications/initialized"}); })
+  .catch(error => cover(error.message));
+</script></body></html>

@@ -1,0 +1,355 @@
+"""실제 OpenSCAD/슬라이서와 HTTP 를 쓰되, 프린터에는 아무것도 보내지 않는다."""
+import base64
+import copy
+import http.client
+import io
+import json
+import re
+import shutil
+import socket
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+import zlib
+from pathlib import Path
+from unittest import mock
+
+import support  # 가장 먼저: 실제 설정을 쓰지 않게 한다
+
+import anyio
+import httpx2
+import trimesh
+import uvicorn
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+from PIL import Image as PngImage
+
+import importer
+import live
+import mcp_server
+import printer
+from machines import MACHINES
+from test_printer import READY
+
+TOKEN = support.token(mcp_server.login)
+
+
+def connect(url):
+    """로그인한 AI 앱처럼 접속한다."""
+    return Client(streamable_http_client(url, http_client=httpx2.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"}, timeout=120)))
+
+
+class McpTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            cls.port = s.getsockname()[1]
+        support.presets()
+        cls.real_models = mcp_server.MODELS
+        mcp_server.MODELS = Path(tempfile.mkdtemp(prefix="chat2print-models-"))
+        cls.srv = uvicorn.Server(uvicorn.Config(mcp_server.make_app(), port=cls.port, log_level="error"))
+        cls.thread = threading.Thread(target=cls.srv.run, daemon=True)
+        cls.thread.start()
+        while not cls.srv.started:
+            time.sleep(0.05)
+        cls.url = f"http://127.0.0.1:{cls.port}/mcp"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.should_exit = True
+        cls.thread.join(10)
+        shutil.rmtree(mcp_server.MODELS)
+        mcp_server.MODELS = cls.real_models
+
+    def setUp(self):
+        fakes = {"read_status": mock.Mock(return_value=READY), "upload": mock.Mock(),
+                 "start_print": mock.Mock(return_value="RUNNING"), "stop_print": mock.Mock(return_value="FAILED")}
+        patcher = mock.patch.multiple(mcp_server.printer, **fakes)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.fakes = fakes
+
+    def call(self, tool, **args):
+        async def go():
+            async with connect(self.url) as client:
+                return await client.call_tool(tool, args)
+        return anyio.run(go)
+
+    def make(self, *parts, printer_name="A2L", **extra):
+        return self.call("create_model", printer_name=printer_name, name="시험",
+                         parts=[{"ams_slot": slot, "openscad_code": code} for slot, code in parts], **extra)
+
+    def info(self, result):
+        self.assertFalse(result.is_error, result.content)
+        return json.loads(result.content[0].text)
+
+    def test_create_then_print(self):
+        made = self.make((1, "cube([20,10,5]);"))
+        info = self.info(made)
+        self.assertEqual((info["size_mm"], info["color_changes"]), ([20, 10, 5], 0))
+        image = PngImage.open(io.BytesIO(base64.b64decode(made.content[1].data))).convert("RGBA")
+        solid = [p for p in image.get_flattened_data() if p[3] == 255]
+        r, g, b = (sum(p[i] for p in solid) / len(solid) for i in range(3))
+        self.assertGreater(r, 2 * max(g, b))  # 1번 슬롯의 빨강이 미리보기에 나온다
+        self.assertTrue(self.call("start_print", model_id=info["model_id"], bed_is_clear=False).is_error)
+        changed = copy.deepcopy(READY)
+        changed["ams"]["ams"][0]["tray"][0]["tray_color"] = "FFFFFFFF"
+        self.fakes["read_status"].return_value = changed
+        self.assertIn("바뀌었습니다", self.call("start_print", model_id=info["model_id"], bed_is_clear=True).content[0].text)
+        self.fakes["upload"].assert_not_called()
+        self.fakes["read_status"].return_value = READY
+        self.assertFalse(self.call("start_print", model_id=info["model_id"], bed_is_clear=True).is_error)
+        self.fakes["start_print"].assert_called_once()
+
+    def four_colors(self, printer_name):
+        full = copy.deepcopy(READY)
+        full["ams"]["ams"][0]["tray"] = [{"id": str(i), "tray_type": "PLA", "tray_color": c + "FF"}
+                                         for i, c in enumerate(("E8DBB7", "AE96D4", "00AE42", "8E9089"))]
+        self.fakes["read_status"].return_value = full
+        size = 180 if printer_name == "P1S" else 250  # 색 교체 탑과 겹치지 않는지 큰 물체로 확인
+        order = (3, 1, 4, 2)
+        info = self.info(self.make((order[0], f"cube([{size},{size},1]);"), *(
+            (slot, f"translate([{20 + i * 40},20,1]) cube([30,30,0.6]);") for i, slot in enumerate(order[1:])),
+            printer_name=printer_name))
+        self.assertEqual(info["colors"], ["#00AE42", "#E8DBB7", "#8E9089", "#AE96D4"])
+        self.assertGreaterEqual(info["color_changes"], 3)
+        package = mcp_server.MODELS / info["model_id"] / "model.gcode.3mf"
+        command = printer.print_command(MACHINES[printer_name], package, "x", order, full)["print"]
+        self.assertEqual(command["ams_mapping"], [2, 0, 3, 1])
+        with zipfile.ZipFile(package) as z:
+            code = z.read("Metadata/plate_1.gcode").decode()
+            self.assertEqual(json.loads(z.read("Metadata/project_settings.config"))["enable_prime_tower"], "1")
+        feature, tower, model, x = "", [], [], 0.0
+        for line in code.split("; EXECUTABLE_BLOCK_START")[-1].splitlines():
+            if line.startswith("; FEATURE:"):
+                feature = line
+            if re.match(r"\s*G[0-3]\s", line):
+                axis = dict(re.findall(r"([XYE])(-?[\d.]+)", line.split(";")[0]))
+                x = float(axis.get("X", x))
+                if float(axis.get("E", 0)) > 0 and len(axis) > 1 and feature and "Custom" not in feature:
+                    (tower if "Prime tower" in feature else model).append(x)
+        self.assertTrue(tower)
+        print(printer_name, "탑 X", min(tower), max(tower), "물체 X", min(model), max(model), info["minutes"], "분", info["grams"], "g")
+        self.assertLess(max(tower), min(model))
+
+    def test_four_colors_a2l(self):
+        self.four_colors("A2L")
+
+    def test_four_colors_p1s(self):
+        self.four_colors("P1S")
+
+    def test_p1s_goes_to_p1s(self):
+        model = self.info(self.make((3, "cube(20);"), printer_name="P1S"))["model_id"]
+        self.assertFalse(self.call("start_print", model_id=model, bed_is_clear=True).is_error)
+        for name in ("read_status", "upload", "start_print"):
+            self.assertEqual(self.fakes[name].call_args.args[0].name, "P1S")
+        self.assertTrue(self.make((3, "cube([300,20,5]);"), printer_name="P1S").is_error)
+
+    def test_one_printer_offline(self):
+        self.fakes["read_status"].side_effect = [TimeoutError("응답 없음"), READY]
+        status = json.loads(self.call("printer_status").content[0].text)
+        self.assertIn("unavailable", status["A2L"])
+        self.assertEqual(status["P1S"]["state"], "IDLE")
+
+    def test_supports_change_result(self):
+        code = "translate([0,0,20]) cube([30,30,2]); cube([4,4,20]);"
+        grams = [self.info(self.make((1, code), supports=s))["grams"] for s in (False, True)]
+        self.assertGreater(grams[1], grams[0])
+
+    def settings(self, info):
+        with zipfile.ZipFile(mcp_server.MODELS / info["model_id"] / "model.gcode.3mf") as z:
+            code = z.read("Metadata/plate_1.gcode").decode()
+            return json.loads(z.read("Metadata/project_settings.config")), len(re.findall(r"^; CHANGE_LAYER", code, re.M))
+
+    def test_quality_options(self):
+        cube = (1, "cube(20);")
+        normal, fine = self.info(self.make(cube)), self.info(self.make(cube, layer_height=0.12, infill_percent=40, walls=4))
+        solid = self.info(self.make(cube, layer_height=0.28, infill_percent=100))
+        self.assertEqual((normal["layer_height"], normal["infill"], normal["walls"]), ("0.2", "15%", "2"))
+        self.assertLess(normal["grams"], fine["grams"])
+        self.assertLess(fine["grams"], solid["grams"])
+        (a, layers_a), (b, layers_b), (c, layers_c) = map(self.settings, (normal, fine, solid))
+        self.assertEqual([layers_a, layers_b, layers_c], [100, 166, 72])
+        self.assertEqual((b["sparse_infill_density"], b["wall_loops"]), ("40%", "4"))
+        self.assertTrue(self.make(cube, layer_height=0.4).is_error)
+        self.assertTrue(self.make(cube, infill_percent=120).is_error)
+
+    def test_quality_in_two_colors(self):
+        full = copy.deepcopy(READY)
+        full["ams"]["ams"][0]["tray"][1].update(tray_type="PLA")
+        self.fakes["read_status"].return_value = full
+        info = self.info(self.make((1, "cube([20,20,2.4]);"), (2, "translate([5,5,2.4]) cube([10,10,1.2]);"),
+                                   printer_name="P1S", layer_height=0.12, infill_percent=30, walls=3))
+        settings, layers = self.settings(info)
+        self.assertEqual((settings["layer_height"], settings["sparse_infill_density"], settings["wall_loops"]), ("0.12", "30%", "3"))
+        self.assertGreaterEqual(layers, 29)
+
+    def test_bad_designs(self):
+        for code, reason in (('import("C:/secret.stl");', "쓸 수 없습니다"), ("include <x.scad>", "쓸 수 없습니다"),
+                             ("cube([1,2", "syntax error"), ("cube([400,10,10]);", "베드보다 큽니다"), ("x=1;", "OpenSCAD 오류")):
+            with self.subTest(code):
+                result = self.make((1, code))
+                self.assertTrue(result.is_error)
+                self.assertIn(reason, result.content[0].text)
+        self.assertIn("PETG", self.make((2, "cube(9);")).content[0].text)
+        self.assertIn("서로 달라야", self.make((1, "cube(9);"), (1, "cube(9);")).content[0].text)
+        self.assertTrue(self.call("start_print", model_id="../../x", bed_is_clear=True).is_error)
+
+    def test_status_and_stop(self):
+        self.assertFalse(self.call("printer_status").is_error)
+        self.assertFalse(self.call("stop_print", printer_name="P1S").is_error)
+
+    def test_model_view(self):
+        """만든 모델을 3D 화면이 받아 갈 수 있고, 조각을 합치면 원래 자료가 된다."""
+        result = self.call("create_model", printer_name="P1S", name="x", parts=[{"ams_slot": 1, "openscad_code": "cylinder(h=4, r=10);"}])
+        info = json.loads(result.content[0].text)
+        self.assertEqual(result.content[1].type, "image")  # AI 는 여전히 그림으로 확인한다
+        with mock.patch.object(mcp_server, "PIECE", 1000):
+            first = json.loads(self.call("model_view_data", model_id=info["model_id"]).content[0].text)
+            pieces = [json.loads(self.call("model_view_data", model_id=info["model_id"], piece=i).content[0].text)["data"] for i in range(first["pieces"])]
+        self.assertGreater(len(pieces), 1)
+        self.assertGreater(len(zlib.decompress(base64.b64decode("".join(pieces)))), 1000)
+        self.assertEqual((first["z"][-1], len(first["z"]), first["bed"]), (4.0, 20, list(MACHINES["P1S"].bed[:2])))
+        self.assertFalse(self.call("model_view_data", model_id=info["model_id"], layer=5).is_error)
+        self.assertTrue(self.call("model_view_data", model_id=info["model_id"], layer=20).is_error)
+        self.assertIn(info["model_id"], self.call("show_model", model_id=info["model_id"]).content[0].text)
+        for bad in ("../../data", "00000000"):
+            self.assertTrue(self.call("show_model", model_id=bad).is_error)
+            self.assertTrue(self.call("model_view_data", model_id=bad).is_error)
+
+        async def tools():
+            async with connect(self.url) as client:
+                return {t.name: t.meta for t in (await client.list_tools()).tools}
+        for name in ("create_model", "show_model", "model_view_data"):
+            self.assertEqual(anyio.run(tools)[name]["ui"]["resourceUri"], mcp_server.MODEL_URI)
+
+    def web(self, method, path, body=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request(method, path, body)
+        reply = c.getresponse()
+        return reply.status, reply.read().decode()
+
+    def test_print_uploaded_file(self):
+        shape = trimesh.util.concatenate([trimesh.creation.box((30, 10, 4)), trimesh.creation.icosphere(radius=4).apply_translation((0, 0, 4))])
+        shape.apply_translation((500, -300, 77))
+        link = json.loads(self.call("get_upload_link").content[0].text)
+        path = link["url"].split("/", 3)[3]
+        want = dict(printer_name="P1S", name="x", file_id=link["file_id"], ams_slot=1)
+        self.assertIn("아직", self.call("import_model", **want).content[0].text)
+        self.assertIn("파일 고르기", self.web("GET", "/" + path)[1])
+        self.assertEqual(self.web("POST", "/" + path + "&name=a.stl", b"not a model")[0], 400)  # 실패하면 다시 올릴 수 있다
+        status, answer = self.web("POST", "/" + path + "&name=../<b>a.stl", shape.export(file_type="stl"))
+        self.assertEqual((status, json.loads(answer)["file_name"]), (200, "..ba.stl"))
+        self.assertEqual([self.web(m, "/" + path)[0] for m in ("GET", "POST")], [410, 410])  # 한 번 쓰면 닫힌다
+        self.assertEqual(self.web("POST", "/upload?ticket=wrong", b"x")[0], 410)
+
+        info = json.loads(self.call("import_model", **want).content[0].text)
+        self.assertEqual(info["size_mm"], [30.0, 10.0, 10.0])
+        turned = json.loads(self.call("import_model", **want, rotate_y=90, scale=2, supports=True).content[0].text)
+        self.assertEqual((turned["size_mm"], turned["supports"]), ([20.0, 20.0, 60.0], True))
+        made = trimesh.load(mcp_server.MODELS / info["model_id"] / "model.stl")
+        self.assertAlmostEqual(made.volume, shape.volume, delta=shape.volume * 0.001)  # 모양이 그대로다
+        self.assertIn("베드보다", self.call("import_model", **want, scale=50).content[0].text)
+        self.assertEqual(json.loads(self.call("start_print", model_id=info["model_id"], bed_is_clear=True).content[0].text)["state"], "RUNNING")
+        for bad in ("../../info", "0" * 16):
+            self.assertTrue(self.call("import_model", **{**want, "file_id": bad}).is_error)
+
+    def test_attached_file(self):
+        async def tools():
+            async with connect(self.url) as client:
+                return {t.name: t for t in (await client.list_tools()).tools}
+        tool = anyio.run(tools)["receive_file"]
+        self.assertEqual(tool.meta["openai/fileParams"], ["file"])
+        shape = tool.input_schema["$defs"]["AttachedFile"]
+        self.assertEqual((set(shape["properties"]), shape["required"]), ({"download_url", "file_id", "mime_type", "file_name"}, ["download_url", "file_id"]))
+        for url in ("http://example.com/a", "https://127.0.0.1/a", "https://192.168.0.1/a", "file:///c:/x", "https://localhost/a"):
+            self.assertTrue(self.call("receive_file", file={"download_url": url, "file_id": "f"}).is_error, url)
+        box = io.BytesIO(trimesh.creation.box((10, 20, 5)).export(file_type="3mf"))
+        with mock.patch.object(importer, "check_public"), mock.patch.object(importer.urllib.request, "build_opener") as opener:
+            opener.return_value.open.return_value = box
+            got = json.loads(self.call("receive_file", file={"download_url": "https://files.example/a", "file_id": "f", "file_name": "상자.3mf"}).content[0].text)
+        self.assertEqual((got["file_name"], got["size_mm"]), ("상자.3mf", [10.0, 20.0, 5.0]))
+
+    def test_help(self):
+        """설명서가 전달되고, 설명서에 적은 버튼 이름이 실제 화면과 같다."""
+        text = self.call("help").content[0].text
+        self.assertIn("설정 화면 여는 법", text)
+        screens = "".join((mcp_server.ROOT / f).read_text(encoding="utf-8") for f in ("settings.html", "tray.py", "live.html"))
+        for label in ("설정 열기", "주소 복사", "연결 끊기", "카메라 보기", "출력 중지", "연결 시험 후 저장", "계속 보기", "프린터 추가"):
+            self.assertIn(label, text)
+            self.assertIn(label, screens)
+
+    def test_camera_photo(self):
+        camera = mcp_server.cameras["P1S"]
+        with mock.patch.object(camera, "snapshot", return_value=(b"\xff\xd8x\xff\xd9", READY)):
+            result = self.call("camera_photo", printer_name="P1S")
+        self.assertEqual(result.content[1].mime_type, "image/jpeg")
+        with mock.patch.object(camera, "snapshot", side_effect=ConnectionError("카메라 연결이 끊겼습니다")):
+            self.assertIn("끊겼습니다", self.call("camera_photo", printer_name="P1S").content[0].text)
+
+    def test_live_view(self):
+        async def go():
+            async with connect(self.url) as client:
+                tools = {t.name: t for t in (await client.list_tools()).tools}
+                page = await client.read_resource(tools["watch_printer"].meta["ui"]["resourceUri"])
+                return tools, page.contents[0]
+        tools, page = anyio.run(go)
+        self.assertEqual(page.mime_type, "text/html;profile=mcp-app")
+        self.assertIn("live_frame", page.text)
+        self.assertEqual(tools["live_frame"].meta["ui"]["visibility"], ["app"])
+        jpeg = io.BytesIO()
+        PngImage.new("RGB", (1280, 720), "red").save(jpeg, "JPEG")
+        light = {"lights_report": [{"node": "chamber_light", "mode": "off"}]}
+        link = mock.MagicMock(status={**READY, **light})
+        link.__enter__.return_value = link
+
+        def frames(_):
+            while True:
+                time.sleep(0.05)
+                yield jpeg.getvalue()
+        with mock.patch.object(printer, "Printer", return_value=link), mock.patch.object(printer, "camera_frames", side_effect=frames) as opened, \
+                mock.patch.object(live, "IDLE_SECONDS", 1), mock.patch.object(printer, "set_light") as light_switch:
+            first = self.call("live_frame", printer_name="P1S")
+            self.assertEqual(first.content[1].mime_type, "image/jpeg")
+            stamp = json.loads(first.content[0].text)["stamp"]
+            second = json.loads(self.call("live_frame", printer_name="P1S", after=stamp).content[0].text)
+            self.assertGreater(second["stamp"], stamp)
+            self.assertEqual(second["state"], "IDLE")
+            photo = self.call("camera_photo", printer_name="P1S").content[1]  # 실시간 화면과 연결 하나를 함께 쓴다
+            self.assertEqual(base64.b64decode(photo.data), jpeg.getvalue())
+            time.sleep(2)  # 아무도 안 보면 연결을 끊고 조명을 되돌린다
+            self.assertIsNone(mcp_server.cameras["P1S"].thread)
+            self.assertEqual(opened.call_count, 1)
+            self.assertEqual([c.args[1] for c in light_switch.call_args_list], ["on", "off"])
+        with mock.patch.object(printer, "Printer", side_effect=ConnectionError("꺼져 있음")):
+            self.assertIn("꺼져 있음", self.call("live_frame", printer_name="A2L").content[0].text)
+
+    def post(self, path, **headers):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", path, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+                  {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **headers})
+        status = c.getresponse().status
+        c.close()
+        return status
+
+    def test_http_access(self):
+        good = {"Authorization": f"Bearer {TOKEN}"}
+        for path in ("/", "/wrong/mcp"):
+            self.assertEqual(self.post(path, **good), 404)
+        self.assertEqual(self.post("/mcp"), 401)
+        self.assertEqual(self.post("/mcp", **good, Host="evil.example"), 421)
+        self.assertEqual(self.post("/mcp", **good, Origin="https://evil.example"), 403)
+        self.assertNotIn(self.post("/mcp", **good, Host=mcp_server.PUBLIC_HOST, Origin="https://claude.ai"), (401, 403, 404, 421))
+
+    def test_printer_names(self):
+        self.assertEqual(self.info(self.make((1, "cube(9);"), printer_name=" p1s "))["printer"], "P1S")
+        self.assertIn("A2L, P1S", self.make((1, "cube(9);"), printer_name="X9").content[0].text)
+        with mock.patch.dict(MACHINES, clear=True):
+            self.assertIn("등록된 프린터가 없습니다", self.call("printer_status").content[0].text)
+
+
+if __name__ == "__main__":
+    unittest.main()

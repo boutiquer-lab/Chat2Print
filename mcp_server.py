@@ -1,0 +1,450 @@
+"""Claude, ChatGPT 대화창에서 모델을 만들고 Bambu Lab 프린터로 출력하는 MCP 서버.
+
+인증은 auth.py 의 로그인(OAuth)이 맡는다. 이 PC 의 127.0.0.1 에서만 열리고, 인터넷 연결은 Tailscale Funnel 이 맡는다.
+"""
+import base64
+import json
+import logging
+import re
+import secrets
+import subprocess
+import threading
+import xml.etree.ElementTree as ET
+import zipfile
+from functools import partial
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Annotated
+
+import anyio
+import trimesh
+from mcp.server.apps import Apps
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
+
+import config
+import importer
+import languages
+import printer
+from auth import SCOPE, Login
+from live import LiveCamera
+from machines import MACHINES, pick
+import toolpath
+from slice import ROOT, TOWER_ZONE, process_changes, slice_model, slice_multicolor
+
+MODELS = ROOT / "models_ai"
+PUBLIC_HOST = config.load()["public_host"] or "localhost"
+PORT = 8766
+PrinterName = Annotated[str, Field(description="printer_status 에 나온 프린터 이름")]
+work_lock = threading.Lock()   # 슬라이서는 한 번에 하나
+print_lock = threading.Lock()
+
+LIVE_URI = "ui://printer/live-1.html"  # 화면을 고치면 번호를 올린다 (대화 앱이 이전 화면을 기억할 수 있다)
+MODEL_URI = "ui://printer/model-1.html"
+
+
+class Cameras(dict):
+    """프린터마다 하나씩, 처음 볼 때 만든다."""
+
+    def __missing__(self, name):
+        machine = pick(name)
+        if machine.name in self:
+            return self[machine.name]
+        self[machine.name] = LiveCamera(machine)
+        return self[machine.name]
+
+
+cameras = Cameras()
+apps = Apps()
+apps.add_html_resource(LIVE_URI, languages.with_translations(ROOT / "live.html"), title="프린터 실시간 화면")
+
+
+apps.add_html_resource(MODEL_URI, languages.with_translations(ROOT / "viewer.html"), title="슬라이싱 3D 보기")
+HELP_LABELS = ("프린터 설정", "설정 열기", "주소 복사", "코드 복사", "승인 코드 복사", "연결 끊기", "카메라 보기", "출력 중지", "연결 시험 후 저장", "프린터 추가", "연결 시험 후 추가", "등록 삭제")
+PIECE = 90_000  # 한 번에 보내는 글자 수. 실시간 화면 사진과 비슷한 크기라 대화 앱이 받아 준다.
+
+
+def model_folder(model_id):
+    folder = MODELS / model_id
+    if not re.fullmatch(r"[0-9a-f]{8}", model_id) or not (folder / "info.json").exists():
+        raise ValueError("없는 model_id 입니다. create_model 을 먼저 실행하세요.")
+    return folder
+
+
+def view_data(model_id, piece, layer):
+    folder = model_folder(model_id)
+    if layer is not None:
+        return {"data": base64.b64encode(toolpath.layer(folder, layer)).decode()}
+    text = base64.b64encode(toolpath.load(folder)["outline"].tobytes()).decode()
+    result = {"pieces": -(-len(text) // PIECE), "data": text[piece * PIECE:(piece + 1) * PIECE]}
+    if piece == 0:
+        info = json.loads((folder / "info.json").read_text(encoding="utf-8"))
+        result.update(toolpath.describe(folder, pick(info["printer"]).bed))
+    return result
+
+
+@apps.tool(resource_uri=MODEL_URI, title="슬라이싱 3D 보기",
+           annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def show_model(model_id: str) -> dict:
+    """이미 만든 모델의 슬라이싱 결과를 대화창에 3D 로 다시 띄운다. 사용자가 돌려 보고 층별로 볼 수 있다.
+    create_model 은 스스로 3D 화면을 띄우므로 그 직후에는 부르지 않는다. 출력 중인 모델은
+    printer_status 의 job 이름 ai_<model_id> 에서 알 수 있다. 화면은 사용자만 본다."""
+    folder = await run(model_folder, model_id)
+    return {"model_id": model_id, "name": json.loads((folder / "info.json").read_text(encoding="utf-8"))["name"], "note": "3D 화면을 띄웠다."}
+
+
+@apps.tool(resource_uri=MODEL_URI, visibility=["app"], title="3D 화면 자료",
+           annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def model_view_data(model_id: str, piece: Annotated[int, Field(ge=0)] = 0, layer: Annotated[int, Field(ge=0)] | None = None) -> list:
+    """3D 화면이 스스로 부르는 기능."""
+    return [json.dumps(await run(view_data, model_id, piece, layer), ensure_ascii=False)]
+
+
+@apps.tool(resource_uri=LIVE_URI, title="실시간 화면",
+           annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def watch_printer(printer_name: PrinterName) -> dict:
+    """대화창에 프린터 카메라의 실시간 화면을 띄운다. 사용자가 실시간, 영상, 지켜보기를 원할 때 쓴다.
+    화면은 사용자만 보며 AI 에게는 사진이 오지 않는다. AI 가 직접 봐야 하면 camera_photo 를 쓴다."""
+    return {"printer": printer_name, "note": "실시간 화면을 띄웠다. 사용자가 화면이 안 보인다고 하면 camera_photo 를 쓴다."}
+
+
+@apps.tool(resource_uri=LIVE_URI, visibility=["app"], title="실시간 화면 갱신",
+           annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def live_frame(printer_name: PrinterName, after: int = 0) -> list:
+    """실시간 화면이 스스로 부르는 기능."""
+    stamp, photo, status = await run(lambda: cameras[printer_name].next(after))
+    summary = summarize_status(status)
+    info = {"stamp": stamp, **{key: summary[key] for key in ("state", "percent", "layer", "minutes_left")}}
+    return [json.dumps(info), Image(data=photo, format="jpeg")]
+
+
+login = Login(f"https://{PUBLIC_HOST}")
+mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, auth=AuthSettings(
+    issuer_url=login.issuer, resource_server_url=login.resource, validate_token_resource=True, required_scopes=[SCOPE],
+    client_registration_options=ClientRegistrationOptions(enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]),
+    revocation_options=RevocationOptions(enabled=True)), instructions="""사용자의 Bambu Lab 프린터로 물건을 만들어 출력한다. 사용자가 쓰는 언어로 답한다.
+순서:
+1. printer_status 로 등록된 프린터의 이름, 상태와 AMS 에 물린 스풀을 확인한다. 사용자가 프린터나 색을 정하지 않았으면
+   지금 물린 스풀을 우리말 색 이름과 남은 양으로 보여주고 고르게 한다. PLA 만 쓸 수 있다.
+2. create_model 로 만든다. 여러 색이면 색마다 part 를 나눈다(최대 4색).
+3. 미리보기, 크기, 시간, 무게를 보여주고 출력할지, 베드가 비었는지 묻는다.
+   사용자가 3D 파일(STL, 3MF, OBJ)을 갖고 있으면 OpenSCAD 로 다시 그리지 말고 원본을 쓴다:
+   ChatGPT 에서 첨부했으면 receive_file, 그 밖에는 get_upload_link 로 링크를 준 다음 import_model.
+4. 사용자가 승인하고 베드가 비었다고 답하면 start_print. 승인 없이 출력을 시작하지 않는다.
+설정하는 곳, 사용법, 할 수 있는 일, 연결 문제를 물으면 추측하지 말고 help 를 읽고 답한다.""")
+
+
+inbox = importer.Inbox(lambda: MODELS / "uploads", login.issuer)
+
+
+class AttachedFile(BaseModel):
+    """ChatGPT 가 채워 주는 첨부파일 정보."""
+    download_url: str
+    file_id: str
+    mime_type: str = ""
+    file_name: str = ""
+
+
+class Part(BaseModel):
+    ams_slot: int = Field(ge=1, le=4, description="이 부품을 출력할 AMS 슬롯 번호 (printer_status 의 slot)")
+    openscad_code: str = Field(description="이 색에 해당하는 부분만 만드는 완전한 OpenSCAD 코드")
+
+
+def spools(status):
+    """슬롯 번호별 (재질, 색)."""
+    unit = next((u for u in status["ams"].get("ams", []) if u["id"] == "0"), {"tray": []})
+    return {int(t["id"]) + 1: (t.get("tray_type") or None, "#" + t.get("tray_color", "")[:6]) for t in unit["tray"]}
+
+
+def openscad():
+    found = next((ROOT / "tools").rglob("openscad.com"), None)
+    if not found:
+        raise RuntimeError("OpenSCAD 가 없습니다. install.bat 을 다시 실행하세요.")
+    return found
+
+
+def render_part(folder, number, scad):
+    # OpenSCAD 는 코드를 실행하지 못하지만 파일은 읽을 수 있으므로 그 기능을 막는다.
+    if re.search(r"\b(import|include|use|surface)\b", scad):
+        raise ValueError("import, include, use, surface 는 쓸 수 없습니다. 외부 라이브러리 없이 작성하세요.")
+    if len(scad) > 200_000:
+        raise ValueError("설계 코드가 너무 깁니다")
+    source, stl = folder / f"part{number}.scad", folder / f"part{number}.stl"
+    source.write_text(scad, encoding="utf-8")
+    try:
+        run = subprocess.run([openscad(), "--backend", "Manifold", "--export-format", "binstl", "-o", str(stl), str(source)],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except subprocess.TimeoutExpired:
+        raise ValueError("모델 생성이 60초를 넘었습니다. $fn 을 줄이거나 단순하게 만드세요.") from None
+    log = (run.stdout + run.stderr).replace(str(folder), "").replace(folder.as_posix(), "")
+    if run.returncode or not stl.exists():
+        raise ValueError(f"{number}번째 부품 OpenSCAD 오류:\n" + log[-1500:])
+    return trimesh.load(stl), [line.strip() for line in log.splitlines() if "WARNING" in line]
+
+
+def slot_colors(machine, slots):
+    """슬롯들이 PLA 인지 확인하고 색을 돌려준다."""
+    loaded = spools(printer.read_status(machine))
+    for slot in slots:
+        if loaded.get(slot, (None,))[0] != "PLA":
+            raise ValueError(f"{machine.name} {slot}번 슬롯은 {loaded.get(slot, (None,))[0] or '비어 있음'}입니다. PLA 만 쓸 수 있습니다.")
+    return [loaded[slot][1] for slot in slots]
+
+
+def new_folder():
+    folder = MODELS / secrets.token_hex(4)
+    folder.mkdir(parents=True)
+    return folder
+
+
+def build(machine, name, parts, supports=False, **quality):
+    changes = process_changes(supports=supports, **quality)
+    slots = [part.ams_slot for part in parts]
+    if not 1 <= len(parts) <= 4 or len(set(slots)) != len(slots):
+        raise ValueError("부품은 1~4개이고 슬롯이 서로 달라야 합니다. 같은 색은 한 부품으로 합치세요.")
+    colors, folder = slot_colors(machine, slots), new_folder()
+    with work_lock:
+        meshes, warnings = zip(*(render_part(folder, i, p.openscad_code) for i, p in enumerate(parts, 1)))
+        return slice_meshes(machine, name, folder, meshes, slots, colors, changes, sum(warnings, []))
+
+
+def build_file(machine, name, file_id, slot, scale, rotate, supports=False, **quality):
+    """받은 파일의 모양을 바꾸지 않고 한 색으로 슬라이싱한다."""
+    changes, colors = process_changes(supports=supports, **quality), slot_colors(machine, [slot])
+    mesh, source = inbox.get(file_id)
+    mesh, warnings = importer.place(mesh, scale, rotate), []
+    if max(mesh.extents) < 5:
+        warnings.append("모델이 5mm 보다 작습니다. 단위가 인치나 미터일 수 있으니 사용자에게 원하는 크기를 묻고 scale 을 쓰세요.")
+    if not mesh.is_watertight:
+        warnings.append("모델에 뚫린 곳이 있습니다. 슬라이싱은 되었지만 3D 화면에서 빠진 벽이 없는지 확인하세요.")
+    with work_lock:
+        return slice_meshes(machine, name, new_folder(), [mesh], [slot], colors, changes, warnings,
+                            source_file=source["file_name"], scale=scale, rotate=list(rotate))
+
+
+def slice_meshes(machine, name, folder, meshes, slots, colors, changes, warnings, **extra):
+    whole = trimesh.util.concatenate(meshes)
+    size = [round(float(v), 1) for v in whole.extents]
+    bed = machine.bed if len(meshes) == 1 else (machine.bed[0] - TOWER_ZONE, *machine.bed[1:])
+    if any(s > limit for s, limit in zip(size, bed)):
+        raise ValueError(f"{machine.name} 베드보다 큽니다: {size} mm (이 색 수에서 최대 {bed})")
+    if len(meshes) == 1:
+        meshes[0].export(folder / "model.stl")
+        slice_model(folder / "model.stl", machine, folder, changes, colors)
+    else:
+        slice_multicolor(meshes, machine, folder, colors, changes)
+    with zipfile.ZipFile(folder / "model.gcode.3mf") as z:
+        plate = ET.fromstring(z.read("Metadata/slice_info.config")).find("plate")
+        preview = z.read("Metadata/plate_1.png")
+        swaps = len(re.findall(r"^\s*T[0-3]\s*$", z.read("Metadata/plate_1.gcode").decode("utf-8", "replace"), re.M))
+    values = {m.get("key"): m.get("value") for m in plate.findall("metadata")}
+    info = {"model_id": folder.name, "printer": machine.name, "name": name, "size_mm": size,
+            "minutes": round(float(values["prediction"]) / 60), "grams": float(values["weight"]),
+            "ams_slots": slots, "colors": colors, "color_changes": max(swaps - 1, 0), "supports": "enable_support" in changes,
+            "layer_height": changes["layer_height"], "infill": changes["sparse_infill_density"], "walls": changes["wall_loops"],
+            "material": "PLA", "separate_pieces_per_part": [int(m.body_count) for m in meshes],
+            "watertight": all(m.is_watertight for m in meshes), "warnings": warnings[:10], **extra}
+    (folder / "info.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+    return info, preview
+
+
+def summarize_status(status):
+    unit = next((u for u in status["ams"].get("ams", []) if u["id"] == "0"), {"tray": []})
+    return {"state": status["gcode_state"], "error": status.get("print_error") or None,
+            "job": status.get("subtask_name"), "percent": status.get("mc_percent"),
+            "minutes_left": status.get("mc_remaining_time"),
+            "layer": f"{status.get('layer_num')}/{status.get('total_layer_num')}",
+            "nozzle_c": status.get("nozzle_temper"), "bed_c": status.get("bed_temper"),
+            "ams_slots": [{"slot": int(t["id"]) + 1, "material": t.get("tray_type") or None,
+                           "brand": t.get("tray_sub_brands"), "color": "투명" if t.get("tray_color", "").endswith("00") and len(t["tray_color"]) == 8
+                           else "#" + t.get("tray_color", "")[:6],
+                           "percent_left": t["remain"] if t.get("remain", -1) >= 0 else None} for t in unit["tray"]]}
+
+
+def all_status():
+    result = {}
+    for machine in list(MACHINES.values()):  # 한 대가 꺼져 있어도 다른 한 대는 보여준다
+        try:
+            result[machine.name] = {"model": machine.kind, "max_size_mm": machine.bed, **summarize_status(printer.read_status(machine))}
+        except Exception as error:
+            result[machine.name] = {"unavailable": str(error) or type(error).__name__}
+    if not result:
+        raise ValueError("등록된 프린터가 없습니다. 프린터 PC 의 설정 화면에서 추가하라고 안내하세요. 방법은 help 에 있습니다.")
+    return result
+
+
+def launch(model_id, bed_is_clear):
+    folder = model_folder(model_id)
+    if not bed_is_clear:
+        raise ValueError("사용자에게 베드가 비어 있는지 먼저 확인하세요.")
+    info = json.loads((folder / "info.json").read_text(encoding="utf-8"))
+    if "ams_slots" not in info:
+        raise ValueError("예전 버전에서 만든 모델입니다. create_model 로 다시 만드세요.")
+    machine = pick(info["printer"])
+    package, name = folder / "model.gcode.3mf", f"ai_{model_id}.gcode.3mf"
+    with print_lock:
+        status, slots = printer.read_status(machine), info["ams_slots"]
+        printer.print_command(machine, package, name, slots, status)  # 업로드 전에 거부
+        if [spools(status)[slot][1] for slot in slots] != info["colors"]:
+            raise ValueError("모델을 만든 뒤 AMS 스풀이 바뀌었습니다. printer_status 를 다시 보고 새로 만드세요.")
+        printer.upload(machine, package, name)
+        state = printer.start_print(machine, package, name, slots)
+    return {"state": state, **info}
+
+
+async def run(function, *args):
+    """느린 작업을 스레드에서 돌리고, 실패 이유가 AI 에게 전달되게 한다."""
+    try:
+        return await anyio.to_thread.run_sync(function, *args)
+    except Exception as error:
+        raise ToolError(str(error) or type(error).__name__) from error
+
+
+@mcp.tool(title="3D 모델 만들기", meta={"ui": {"resourceUri": MODEL_URI}}, annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+async def create_model(printer_name: PrinterName, name: str, parts: list[Part], supports: bool = False,
+                       layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
+                       infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
+                       walls: Annotated[int, Field(ge=1, le=10)] = 2) -> list:
+    """OpenSCAD 로 3D 모델을 만들고 그 프린터(PLA, 0.4mm 노즐)용으로 슬라이싱한다. 출력은 하지 않는다.
+    parts 는 색마다 하나씩이다. 한 색이면 1개, 최대 4색이며 각 부품에 AMS 슬롯을 지정한다.
+    모든 부품은 같은 좌표계를 쓰고 조립된 위치 그대로 만든다. 색이 맞닿는 곳은 difference() 로 파내어 겹치지 않게 한다.
+    한 층에 색이 여럿이면 층마다 필라멘트를 바꾸느라 시간과 버리는 양이 크게 는다. 글자나 무늬는 윗면에
+    0.6~1mm 깊이로만 넣거나 색을 높이별로 쌓아 color_changes 를 줄인다. 색 부분의 폭은 0.8mm 이상으로 한다.
+    layer_height(mm): 0.2 기본, 곱게 0.12 나 0.08, 빠르게 0.28. infill_percent: 15 기본, 튼튼하게 30~50.
+    walls: 벽 겹 수, 2 기본(한 겹 약 0.42mm). 힘을 받는 물건은 인필보다 walls 를 3~4 로 늘리는 것이 효과적이다.
+    사용자가 말하지 않으면 기본값을 쓰고, 바꾸면 시간과 무게가 어떻게 달라지는지 알려준다.
+    단위는 mm, Z 가 위쪽이다. 바닥이 평평하고 서포트가 필요 없는 방향으로 눕혀 설계한다.
+    벽은 1.2mm 이상, 끼워지는 부분은 0.2~0.4mm 여유를 둔다. 45도 넘게 뜬 부분이 불가피하면 supports=true.
+    최대 크기는 printer_status 의 max_size_mm 이고, 여러 색이면 가로가 65mm 줄어든다.
+    사용자에게는 돌려 볼 수 있는 3D 화면이 자동으로 뜬다.
+    결과의 미리보기가 의도와 맞는지 확인하고 틀리면 고쳐서 다시 만든다.
+    그다음 사용자에게 크기, 시간, 무게, 색을 알려주고 출력할지 묻는다."""
+    info, preview = await run(partial(build, layer_height=layer_height, infill_percent=infill_percent, walls=walls),
+                              await run(pick, printer_name), name, parts, supports)
+    return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
+
+
+@mcp.tool(title="파일 올리기 링크", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+async def get_upload_link() -> dict:
+    """사용자가 가진 3D 파일(STL, 3MF, OBJ)을 원본 그대로 받을 일회용 링크를 만든다. 사용자에게 url 을 누를 수 있는 링크로 주고,
+    파일을 올린 뒤 알려달라고 한다. 올렸다고 하면 file_id 로 import_model 을 부른다.
+    채팅에 첨부된 파일은 이 서버가 볼 수 없으므로, 첨부했더라도 receive_file 이 안 되면 이 링크를 쓴다."""
+    return inbox.new_link()
+
+
+@mcp.tool(title="첨부파일 받기", meta={"openai/fileParams": ["file"]},
+          annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
+async def receive_file(file: AttachedFile) -> dict:
+    """ChatGPT 전용: 사용자가 대화에 첨부한 3D 파일(STL, 3MF, OBJ)을 원본 그대로 받는다. download_url 을 지어내지 않는다.
+    실패하거나 다른 앱이면 get_upload_link 를 쓴다. 받은 뒤 결과의 file_id 로 import_model 을 부른다."""
+    return await run(inbox.download, file.download_url, file.file_name)
+
+
+@mcp.tool(title="파일로 모델 만들기", meta={"ui": {"resourceUri": MODEL_URI}},
+          annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_slot: Annotated[int, Field(ge=1, le=4)],
+                       scale: Annotated[float, Field(gt=0, le=1000)] = 1,
+                       rotate_x: float = 0, rotate_y: float = 0, rotate_z: float = 0, supports: bool = False,
+                       layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
+                       infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
+                       walls: Annotated[int, Field(ge=1, le=10)] = 2) -> list:
+    """받아 둔 사용자의 3D 파일을 모양 그대로 한 색(PLA)으로 슬라이싱한다. 출력은 하지 않는다. 다음은 create_model 과 같다.
+    파일 안의 색과 슬라이서 설정은 쓰지 않는다. 3MF 에 여러 물체가 있으면 놓인 위치 그대로 모두 출력된다.
+    미리보기에서 떠 있거나 넘어질 자세면 rotate_x/y/z(도)로 넓고 평평한 면이 바닥에 오게 하고 다시 부른다.
+    45도 넘게 뜬 부분이 있으면 supports=true. scale 은 사용자가 크기를 바꾸라고 했거나 단위가 틀린 것이 확인됐을 때만 바꾼다(인치면 25.4).
+    크기, 시간, 무게, 색, warnings 를 알려주고 출력할지 묻는다."""
+    info, preview = await run(partial(build_file, supports=supports, layer_height=layer_height, infill_percent=infill_percent, walls=walls),
+                              await run(pick, printer_name), name, file_id, ams_slot, scale, (rotate_x, rotate_y, rotate_z))
+    return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
+
+
+@mcp.tool(title="사용 설명서", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def help() -> str:
+    """이 프린터 플러그인의 사용 설명서. 처음 설치와 설정, 프린터 개발자 모드 켜기, 설정은 어디서 하는지, 무엇을 할 수 있는지, 새 AI 앱 연결, 파일 올리기, 카메라,
+    오류 해결처럼 사용법이나 문제를 물으면 답하기 전에 읽는다. 프린터가 지금 되는지는 printer_status 로 함께 확인한다."""
+    names = "\n".join(f"- {ko} / {' / '.join(languages.TABLE[ko])}" for ko in HELP_LABELS)
+    return (ROOT / "help.md").read_text(encoding="utf-8") + "\n## 버튼 이름 (한국어 / 영어 / 일본어)\n" + names + "\n"
+
+
+@mcp.tool(title="프린터 상태", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def printer_status() -> dict:
+    """등록된 모든 프린터의 이름, 기종, 현재 상태, 진행률, AMS 슬롯별 재질과 색을 읽는다."""
+    return await run(all_status)
+
+
+@mcp.tool(title="카메라 사진", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+async def camera_photo(printer_name: PrinterName) -> list:
+    """프린터 내장 카메라로 지금 모습을 한 장 찍는다. 조명이 꺼져 있으면 찍는 동안만 켠다.
+    사용자가 사진이나 출력 모습을 보고 싶어 할 때 쓴다. 사진만 보고 베드가 비었다고 단정하지 말고 사용자에게 묻는다."""
+    photo, status = await run(lambda: cameras[printer_name].snapshot())
+    return [json.dumps(summarize_status(status), ensure_ascii=False), Image(data=photo, format="jpeg")]
+
+
+@mcp.tool(title="출력 시작", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
+async def start_print(model_id: str, bed_is_clear: bool) -> dict:
+    """create_model 로 만든 모델의 실제 출력을, 만들 때 고른 프린터와 AMS 슬롯으로 시작한다. 되돌릴 수 없다.
+    사용자가 이 모델의 출력을 명시적으로 승인하고, 베드가 비었다고 직접 말한 경우에만 호출한다."""
+    return await run(launch, model_id, bed_is_clear)
+
+
+@mcp.tool(title="출력 중지", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
+async def stop_print(printer_name: PrinterName) -> dict:
+    """진행 중인 출력을 취소한다. 이어서 출력할 수 없다. 사용자가 중지를 요청했을 때만 호출한다."""
+    return {"state": await run(printer.stop_print, await run(pick, printer_name))}
+
+
+mcp.custom_route("/approve", methods=["GET", "POST"])(login.approve_page)
+mcp.custom_route("/upload", methods=["GET", "POST"])(inbox.page)
+
+
+def make_app():
+    return mcp.streamable_http_app(
+        json_response=True, stateless_http=True,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[PUBLIC_HOST, "127.0.0.1:*", "localhost:*"],
+            allowed_origins=["https://claude.ai", "https://chatgpt.com"]))
+
+
+KNOWN_PATHS = ("/mcp", "/authorize", "/approve", "/token", "/register", "/revoke", "/upload")
+
+
+class RequestLog:
+    """연결 문제를 찾기 위한 접속 기록(data/requests.log). 요청 내용은 남기지 않는다."""
+
+    def __init__(self, app):
+        self.app = app
+        handler = RotatingFileHandler(config.DATA / "requests.log", maxBytes=500_000, backupCount=1, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        self.log = logging.getLogger("requests")
+        self.log.propagate = False
+        self.log.setLevel(logging.INFO)
+        self.log.addHandler(handler)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope["headers"]}
+        body, status = b"", 0
+
+        async def read():
+            nonlocal body
+            message = await receive()
+            body = (body + message.get("body", b""))[:4000]
+            return message
+
+        async def write(message):
+            nonlocal status
+            status = message.get("status", status)
+            await send(message)
+        try:
+            await self.app(scope, read, write)
+        finally:
+            called = re.findall(rb'"(?:method|protocolVersion)"\s*:\s*"([\w/.-]+)"', body)
+            path = scope["path"]
+            self.log.info("%s %s %s %s ua=%r origin=%r", scope["method"], path if path in KNOWN_PATHS or ".well-known" in path
+                          else "<other>", status, b" ".join(called).decode(), headers.get("user-agent", "")[:60], headers.get("origin"))

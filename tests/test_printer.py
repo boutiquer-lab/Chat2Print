@@ -1,0 +1,68 @@
+import copy
+import json
+import threading
+import time
+import unittest
+import zipfile
+from unittest import mock
+
+import support  # 가장 먼저: 실제 설정을 쓰지 않게 한다
+
+import printer
+from machines import MACHINES
+
+PACKAGE = support.folder / "a2l.gcode.3mf"
+with zipfile.ZipFile(PACKAGE, "w") as z:
+    z.writestr("Metadata/project_settings.config", json.dumps({"printer_model": "Bambu Lab A2L", "nozzle_diameter": ["0.4"]}))
+    z.writestr("Metadata/slice_info.config", '<config><plate><filament id="1" type="PLA"/></plate></config>')
+    z.writestr("Metadata/plate_1.gcode.md5", "0" * 32)
+READY = {"gcode_state": "IDLE", "print_error": 0, "nozzle_diameter": "0.4", "ams": {"ams": [
+    {"id": "0", "tray": [{"id": "0", "tray_type": "PLA", "tray_color": "D02020FF"}, {"id": "1", "tray_type": "PETG", "tray_color": "00000000"},
+    {"id": "2", "tray_type": "PLA", "tray_color": "00AE42FF"}]}]}}
+
+
+class PrintCommandTest(unittest.TestCase):
+    def build(self, slot=3, machine="A2L", **changes):
+        return printer.print_command(MACHINES[machine], PACKAGE, "x.gcode.3mf", [slot], {**copy.deepcopy(READY), **changes})["print"]
+
+    def test_slot_mapping(self):
+        command = self.build()
+        self.assertEqual(command["ams_mapping"], [2])
+        self.assertEqual(command["ams_mapping2"], [{"ams_id": 0, "slot_id": 2}])
+
+    def test_can_print_after_cancel(self):
+        self.build(gcode_state="FAILED", print_error=printer.CANCELLED)
+
+    def test_refusals(self):
+        for case in ({"slot": 2}, {"slot": 4}, {"gcode_state": "RUNNING"}, {"gcode_state": "PAUSE"},
+                     {"print_error": 5}, {"nozzle_diameter": "0.6"}, {"machine": "P1S"}, {"ams": {}}):
+            with self.subTest(case), self.assertRaises((ValueError, RuntimeError)) as caught:
+                self.build(**case)
+            print("거부:", caught.exception)
+
+
+class SharedConnectionTest(unittest.TestCase):
+    def setUp(self):
+        self.machine = MACHINES["P1S"]
+        self.link = mock.Mock(error=None, machine=self.machine, status={**READY, "gcode_state": "FINISH"}, heard=time.monotonic(), replies=["old"])
+        self.link.changed = threading.Condition()
+        self.link.client.is_connected.return_value = True
+        self.addCleanup(printer.shared.clear)
+        printer.shared["P1S"] = self.link
+
+    def test_reuses_healthy_link(self):
+        with mock.patch.object(printer, "Printer", side_effect=AssertionError("새 연결을 열면 안 된다")):
+            status = printer.read_status(self.machine)
+        status["gcode_state"] = "changed"
+        self.assertEqual(self.link.status["gcode_state"], "FINISH")
+
+    def test_opens_new_when_unhealthy(self):
+        for change in ({"error": "거부"}, {"heard": time.monotonic() - 60}):
+            with self.subTest(change), mock.patch.multiple(self.link, **change), \
+                    mock.patch.object(printer, "Printer", side_effect=ConnectionError("새 연결")):
+                with self.assertRaisesRegex(ConnectionError, "새 연결"):
+                    printer.read_status(self.machine)
+
+
+if __name__ == "__main__":
+    unittest.main()

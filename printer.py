@@ -1,0 +1,254 @@
+"""등록된 프린터(machines.py)와 같은 네트워크에서 직접 통신한다: 상태 읽기, 파일 업로드, 출력 시작."""
+import copy
+import ftplib
+import json
+import socket
+import ssl
+import struct
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
+from contextlib import contextmanager
+from pathlib import Path
+
+import paho.mqtt.client as mqtt
+
+
+def tls_context(machine):
+    """처음 확인한 이 프린터의 인증서와 정확히 같을 때만 접속 코드를 보낸다."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.load_verify_locations(machine.cert_file)
+    return context
+
+
+class Printer:
+    """with Printer(machine) as p: 로 쓰는 MQTT 연결. p.status 는 최신 보고를 합친 상태."""
+
+    def __init__(self, machine, code=None):
+        self.machine = machine
+        self.status, self.replies, self.error, self.heard = {}, [], None, 0.0
+        self.changed = threading.Condition()
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"chat2print-{uuid.uuid4().hex[:8]}")
+        self.client.username_pw_set("bblp", code or machine.code)
+        self.client.tls_set_context(tls_context(machine))
+        self.client.on_connect = self._on_connect
+        self.client.on_subscribe = lambda *_: self.send(
+            {"pushing": {"sequence_id": "1", "command": "pushall", "version": 1, "push_target": 1}})
+        self.client.on_message = self._on_message
+
+    def _on_connect(self, client, _, __, reason, ___):
+        if reason.is_failure:
+            with self.changed:
+                self.error = f"프린터가 접속을 거부했습니다 ({reason})"
+                self.changed.notify_all()
+        else:
+            client.subscribe(f"device/{self.machine.serial}/report")
+
+    def _on_message(self, _, __, message):
+        report = json.loads(message.payload).get("print", {})
+        with self.changed:
+            self.heard = time.monotonic()
+            if report.get("command") == "project_file":
+                self.replies.append(report)
+            else:
+                self.status.update(report)
+            self.changed.notify_all()
+
+    def send(self, payload, qos=0):
+        return self.client.publish(f"device/{self.machine.serial}/request", json.dumps(payload), qos=qos)
+
+    def wait(self, condition, timeout):
+        with self.changed:
+            return self.changed.wait_for(lambda: self.error or condition(), timeout)
+
+    def __enter__(self):
+        self.client.connect(self.machine.ip, 8883, 30)
+        self.client.loop_start()
+        try:
+            if not self.wait(lambda: "gcode_state" in self.status and "ams" in self.status, 15):
+                raise TimeoutError("프린터가 상태를 보내지 않습니다")
+            if self.error:
+                raise PermissionError(self.error)
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.client.disconnect()
+        self.client.loop_stop()
+
+
+shared = {}  # 감시(monitor.py)가 늘 열어 두는 연결. 프린터는 동시 접속을 여러 개 받지 못한다.
+
+
+@contextmanager
+def connect(machine):
+    """감시 중인 연결이 살아 있으면 함께 쓰고, 없으면 새로 연결한다."""
+    link = shared.get(machine.name)
+    if link and not link.error and link.machine.ip == machine.ip and link.client.is_connected() \
+            and time.monotonic() - link.heard < 30:
+        yield link
+    else:
+        with Printer(machine) as own:
+            yield own
+
+
+def read_status(machine, code=None):
+    with Printer(machine, code) if code else connect(machine) as printer, printer.changed:
+        return copy.deepcopy(printer.status)
+
+
+class ImplicitFTPS(ftplib.FTP_TLS):
+    """990 포트는 처음부터 TLS 이고, 데이터 연결은 제어 연결의 세션을 재사용해야 한다."""
+
+    def connect(self, host, port=990, timeout=20):
+        self.host, self.port, self.timeout = host, port, timeout
+        raw = socket.create_connection((host, port), timeout)
+        self.af = raw.family
+        self.sock = self.context.wrap_socket(raw)
+        self.file = self.sock.makefile("r", encoding=self.encoding)
+        self.welcome = self.getresp()
+        return self.welcome
+
+    def ntransfercmd(self, cmd, rest=None):
+        connection, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        return self.context.wrap_socket(connection, session=self.sock.session), size
+
+
+def upload(machine, package, name):
+    code = machine.code
+    ftp = ImplicitFTPS(context=tls_context(machine))
+    ftp.connect(machine.ip)
+    try:
+        ftp.login("bblp", code, secure=False)  # 이미 TLS 안이다
+        ftp.prot_p()
+        with open(package, "rb") as source, ftp.transfercmd(f"STOR {name}") as connection:
+            while chunk := source.read(65536):
+                connection.sendall(chunk)
+        try:
+            ftp.voidresp()
+        except (TimeoutError, OSError):
+            pass  # 일부 A 시리즈는 완료 응답을 안 준다. 아래 크기 확인으로 판정한다.
+    finally:
+        ftp.close()
+    check = ImplicitFTPS(context=tls_context(machine))
+    check.connect(machine.ip)
+    try:
+        check.login("bblp", code, secure=False)
+        check.voidcmd("TYPE I")
+        size = check.size(name)
+    finally:
+        check.close()
+    if size != Path(package).stat().st_size:
+        raise OSError(f"업로드가 완전하지 않습니다 ({size} 바이트)")
+
+
+CANCELLED = 0x0300400C  # 사용자가 이전 출력을 취소한 기록. 다음 출력을 막지 않는다.
+
+
+def print_command(machine, package, name, slots, status):
+    """검사를 통과한 경우에만 출력 명령을 만든다. slots 는 필라멘트 번호 순서의 AMS 슬롯(1~4)."""
+    if status["gcode_state"] not in ("IDLE", "FINISH", "FAILED"):
+        raise RuntimeError(f"프린터가 사용 중입니다 ({status['gcode_state']})")
+    if status.get("print_error") not in (None, 0, CANCELLED):
+        raise RuntimeError(f"프린터에 오류가 있습니다 ({status['print_error']:08X})")
+    with zipfile.ZipFile(package) as z:
+        settings = json.loads(z.read("Metadata/project_settings.config"))
+        plate = ET.fromstring(z.read("Metadata/slice_info.config")).find("plate")
+        md5 = z.read("Metadata/plate_1.gcode.md5").decode().strip()
+    filaments = plate.findall("filament")
+    if settings["printer_model"] != machine.model:
+        raise ValueError(f"{machine.name}용 파일이 아닙니다")
+    if len(set(slots)) != len(slots) or not {int(f.get("id")) for f in filaments} <= set(range(1, len(slots) + 1)):
+        raise ValueError("파일의 색 수와 AMS 슬롯 지정이 맞지 않습니다")
+    if float(settings["nozzle_diameter"][0]) != float(status["nozzle_diameter"]):
+        raise ValueError(f"노즐 크기가 다릅니다 (프린터 {status['nozzle_diameter']}mm)")
+    unit = next((u for u in status["ams"].get("ams", []) if u["id"] == "0"), None)
+    trays = {int(t["id"]) + 1: t.get("tray_type") for t in unit["tray"]} if unit else {}
+    for filament in filaments:
+        slot = slots[int(filament.get("id")) - 1]
+        if trays.get(slot) != filament.get("type"):
+            raise ValueError(f"{slot}번 슬롯은 {trays.get(slot) or '비어 있음'}, 파일은 {filament.get('type')}입니다")
+    job = str(int(time.time() * 1000) % 2_147_483_647 or 1)
+    return {"print": {
+        "sequence_id": "20000", "command": "project_file", "param": "Metadata/plate_1.gcode",
+        "url": f"ftp://{name}", "file": name, "md5": md5, "subtask_name": name.removesuffix(".gcode.3mf"),
+        "bed_type": "auto", "timelapse": False, "bed_leveling": True, "auto_bed_leveling": 1,
+        "flow_cali": False, "extrude_cali_flag": 2, "extrude_cali_manual_mode": 0, "nozzle_offset_cali": 0,
+        "vibration_cali": True, "layer_inspect": False,
+        "use_ams": True, "ams_mapping": [s - 1 for s in slots],
+        "ams_mapping2": [{"ams_id": 0, "slot_id": s - 1} for s in slots],
+        "profile_id": "0", "project_id": job, "subtask_id": job, "task_id": job}}
+
+
+def start_print(machine, package, name, slots):
+    with connect(machine) as printer:
+        printer.replies = []
+        command = print_command(machine, package, name, slots, printer.status)
+        printer.send(command, qos=1).wait_for_publish(10)
+        printer.wait(lambda: printer.status["gcode_state"] in ("PREPARE", "RUNNING", "SLICING")
+                     or printer.status.get("print_error") not in (None, 0, CANCELLED)
+                     or any(str(r.get("result", "")).lower() == "fail" for r in printer.replies), 45)
+        state, error = printer.status["gcode_state"], printer.status.get("print_error")
+        if state not in ("PREPARE", "RUNNING", "SLICING") or error not in (None, 0, CANCELLED):
+            raise RuntimeError(f"출력이 시작되지 않았습니다: 상태 {state}, 오류 {error or 0:08X}, 응답 {printer.replies}")
+        return state
+
+
+def stop_print(machine):
+    with connect(machine) as printer:
+        if printer.status["gcode_state"] not in ("PREPARE", "RUNNING", "PAUSE", "SLICING"):
+            raise RuntimeError("진행 중인 출력이 없습니다")
+        printer.send({"print": {"sequence_id": "20001", "command": "stop", "param": ""}}, qos=1).wait_for_publish(10)
+        if not printer.wait(lambda: printer.status["gcode_state"] in ("FAILED", "IDLE", "FINISH"), 30):
+            raise RuntimeError("중지가 확인되지 않았습니다. 프린터 화면에서 직접 정지하세요.")
+        return printer.status["gcode_state"]
+
+
+def read_exact(stream, size):
+    data = stream.read(size)
+    if len(data) != size:
+        raise ConnectionError("카메라 연결이 끊겼습니다")
+    return data
+
+
+def camera_frames(machine):
+    """내장 카메라가 보내는 JPEG 를 차례로 돌려준다 (P1S 약 1.2초, A2L 약 2.5초 간격)."""
+    login = struct.pack("<4I", 0x40, 0x3000, 0, 0) + b"bblp".ljust(32, b"\0") + machine.code.encode().ljust(32, b"\0")
+    with socket.create_connection((machine.ip, 6000), 5) as raw, tls_context(machine).wrap_socket(raw) as link:
+        link.settimeout(10)
+        link.sendall(login)
+        stream = link.makefile("rb")
+        while True:
+            size = struct.unpack("<I", read_exact(stream, 16)[:4])[0]
+            if not 0 < size < 5_000_000:
+                raise ConnectionError("카메라가 사진이 아닌 응답을 보냈습니다")
+            frame = read_exact(stream, size)
+            if not (frame.startswith(b"\xff\xd8") and frame.endswith(b"\xff\xd9")):
+                raise ConnectionError("카메라 사진이 깨졌습니다")
+            yield frame
+
+
+@contextmanager
+def lit(printer):
+    """조명이 꺼져 있으면 with 블록 동안만 켠다."""
+    dark = any(light.get("node") == "chamber_light" and light.get("mode") == "off"
+               for light in printer.status.get("lights_report", []))
+    if dark:
+        set_light(printer, "on")
+    try:
+        yield dark
+    finally:
+        if dark:
+            set_light(printer, "off")
+
+
+def set_light(printer, mode):
+    printer.send({"system": {"sequence_id": "20002", "command": "ledctrl", "led_node": "chamber_light", "led_mode": mode,
+                             "led_on_time": 500, "led_off_time": 500, "loop_times": 1, "interval_time": 1000}},
+                 qos=1).wait_for_publish(5)

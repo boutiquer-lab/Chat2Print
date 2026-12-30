@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Chat2Print</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f5f4;--card:#fff;--ink:#17211d;--soft:#5c6a64;--line:#d9dfdc;--go:#1f6f54;--bad:#b3341f;--warn:#fff3cf;--warnink:#5a4300}
+@media(prefers-color-scheme:dark){:root{--bg:#121715;--card:#1b2220;--ink:#e8eeeb;--soft:#9aa8a2;--line:#303a36;--go:#4fb08d;--bad:#ff8a73;--warn:#3d3315;--warnink:#ffe3a0}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Segoe UI","Malgun Gothic",sans-serif}:lang(ja) body{font-family:"Yu Gothic UI","Meiryo",sans-serif}
+main{max-width:46rem;margin:0 auto;padding:28px 20px 60px}h1{font-size:1.5rem;margin:0}h2{font-size:1.1rem;margin:36px 0 10px}
+section>div,.row{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:10px}
+.soft{color:var(--soft);font-size:.92rem;margin:4px 0 0}.bad{color:var(--bad)}.head{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
+#asks .row{background:var(--warn);color:var(--warnink);border-color:transparent}.code{font:700 2.4rem/1.2 Consolas,monospace;letter-spacing:.18em}
+button{min-height:40px;padding:0 16px;border:1px solid var(--line);border-radius:8px;background:none;color:inherit;font:inherit;font-weight:600;cursor:pointer}
+button.go{background:var(--go);border-color:var(--go);color:#fff}@media(prefers-color-scheme:dark){button.go{color:#08130e}}button:disabled{opacity:.5}
+:focus-visible{outline:3px solid #5aa9ff;outline-offset:2px}
+details{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}summary{font-weight:600;cursor:pointer;min-height:28px}#new{grid-template-columns:1fr 1fr}#new button{grid-column:1/-1;justify-self:start}
+select,input[type=text],input[type=password]{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit;width:100%}
+form{display:grid;grid-template-columns:1fr 1fr auto;gap:10px;align-items:end;margin-top:14px}form p{grid-column:1/-1;margin:0;min-height:1.5em}@media(max-width:560px){form{grid-template-columns:1fr}}
+label{font-size:.9rem}label.switch{display:flex;gap:12px;align-items:flex-start;font-size:1rem;cursor:pointer}label.switch input{width:20px;height:20px;margin-top:3px;flex:none}
+.spools{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;font-size:.9rem}.spools span{display:flex;gap:6px;align-items:center}.dot{width:18px;height:18px;border-radius:50%;border:1px solid var(--soft)}
+.tools{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.stop{color:var(--bad)}.tools p{flex-basis:100%;margin:0}.tools p:empty{display:none}.cam{width:100%;border-radius:8px;display:block}[hidden]{display:none!important}
+code{font:.95rem Consolas,monospace;overflow-wrap:anywhere}
+</style></head><body><main>
+<h1>프린터 설정</h1><p id="summary" class="soft" role="status">불러오는 중…</p>
+<section id="asks" aria-live="polite"></section>
+<h2>AI 연결</h2><section><div class="head"><span>Claude 나 ChatGPT 에 넣을 주소<br><code id="address"></code></span><button id="copy" class="go">주소 복사</button></div><div id="ais"></div></section>
+<h2>프린터</h2><section id="printers"></section>
+<details id="add"><summary>프린터 추가</summary><p class="soft">프린터 화면에서 LAN Only 와 개발자 모드를 켠 다음, 네트워크 메뉴에 나온 IP 주소와 접속 코드를 넣으세요.</p>
+<form id="new"><label>기종<select name="model"></select></label><label>이름 (비워 두면 기종 이름)<input type="text" name="name" maxlength="20" autocomplete="off"></label>
+<label>IP 주소<input type="text" name="ip" inputmode="decimal" required autocomplete="off"></label><label>접속 코드<input type="password" name="code" required autocomplete="off"></label><button class="go">연결 시험 후 추가</button><p class="soft" role="status"></p></form></details>
+<h2>기타</h2><section>
+<div><label class="switch"><input type="checkbox" id="ntfy"><span>아이폰 푸시 (ntfy 앱)<span class="soft" style="display:block" id="ntfytext"></span></span></label></div></section>
+</main><script>
+/*TRANSLATE*/
+setLanguage(document.cookie.match(/(?:^|; )lang=(ko|en|ja)/)?.[1] || navigator.language);
+const $ = id => document.getElementById(id), STATES = {IDLE:"대기 중",PREPARE:"준비 중",SLICING:"준비 중",RUNNING:"출력 중",PAUSE:"일시정지",FINISH:"출력 완료",FAILED:"중단됨"};
+const make = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = tr(text); if (cls) e.className = cls; return e; };
+const day = t => new Date(t * 1000).toLocaleString(LANG, {month:"long", day:"numeric", hour:"numeric", minute:"2-digit"});
+async function api(path, body) {
+  const r = await fetch("/api/" + path, body && {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  const data = await r.json().catch(() => ({error:"설정 화면을 아이콘에서 다시 여세요"}));
+  if (!r.ok) throw new Error(tr(data.error)); return data;
+}
+function printerCard(p) {
+  const card = make("div"), form = make("form"), note = make("p", "", "soft"), ip = make("input"), code = make("input"), save = make("button", "연결 시험 후 저장", "go");
+  card.append(Object.assign(make("div", "", "head"), {id:"head-" + p.name}), Object.assign(make("div", "", "spools"), {id:"spools-" + p.name}));
+  ip.type = "text"; ip.value = p.ip; ip.inputMode = "decimal"; ip.required = true; code.type = "password"; code.autocomplete = "off"; code.placeholder = tr("바꿀 때만 입력");
+  for (const [text, input] of [["IP 주소", ip], ["접속 코드", code]]) { const l = make("label", text); l.append(input); form.append(l); }
+  form.append(save, note); note.setAttribute("role", "status");
+  form.onsubmit = async event => {
+    event.preventDefault(); save.disabled = true; note.className = "soft"; note.textContent = tr("프린터에 연결하는 중…");
+    try { await api("printer", {name:p.name, ip:ip.value, code:code.value}); code.value = ""; note.textContent = tr("연결됐습니다. 저장했습니다."); }
+    catch (error) { note.className = "bad"; note.textContent = error.message; }
+    save.disabled = false; refresh();
+  };
+  card.append(tools(p), form); return card;
+}
+async function copy(text, button) {
+  const label = button.dataset.label ||= button.textContent;
+  try { await navigator.clipboard.writeText(text); button.textContent = tr("복사됨"); } catch { button.textContent = tr("복사 실패. 직접 입력하세요"); }
+  setTimeout(() => button.textContent = label, 2000);
+}
+// 되돌릴 수 없는 버튼은 4초 안에 한 번 더 눌러야 실행한다
+function twice(button, question, action) {
+  const label = button.textContent; let timer = 0;
+  const reset = () => { clearTimeout(timer); timer = 0; button.textContent = label; };
+  button.onclick = async () => {
+    if (!timer) { button.textContent = tr(question); timer = setTimeout(reset, 4000); return; }
+    reset(); button.disabled = true; try { await action(); } finally { button.disabled = false; }
+  };
+}
+function tools(p) {
+  const box = make("div", "", "tools"), see = make("button", "카메라 보기"), stop = make("button", "출력 중지", "stop"), remove = make("button", "등록 삭제"), note = make("p", "", "soft"), image = make("img", "", "cam");
+  let watching = 0; note.setAttribute("role", "status"); stop.id = "stop-" + p.name; stop.hidden = image.hidden = true; image.alt = tr(`${p.name} 카메라 화면`);
+  const end = text => { watching = 0; see.textContent = tr("카메라 보기"); image.hidden = true; note.textContent = tr(text || ""); };
+  see.onclick = async () => {
+    if (watching) return end();
+    const mine = watching = Date.now(); let after = 0; see.textContent = tr("카메라 닫기"); note.className = "soft"; note.textContent = tr("카메라를 켜는 중…");
+    while (watching === mine) {
+      if (document.hidden || Date.now() - mine > 300000) return end("화면을 쉬는 중입니다. 다시 보려면 카메라 보기를 누르세요.");
+      try {
+        const r = await fetch(`/api/frame?name=${p.name}&after=${after}`);
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "화면을 받지 못했습니다");
+        after = r.headers.get("X-Stamp"); const url = URL.createObjectURL(await r.blob());
+        if (watching !== mine) return URL.revokeObjectURL(url);
+        URL.revokeObjectURL(image.src); image.src = url; image.hidden = false; note.textContent = "";
+      } catch (error) { if (watching === mine) end(`카메라: ${error.message}`); return; }
+    }
+  };
+  twice(remove, "정말 지울까요? 한 번 더 누르세요", async () => {
+    try { await api("remove", {name:p.name}); } catch (error) { note.className = "bad"; note.textContent = error.message; }
+    refresh();
+  });
+  twice(stop, "정말 중지할까요? 한 번 더 누르세요", async () => {
+    note.className = "soft"; note.textContent = tr("중지하는 중…");
+    try { await api("stop", {name:p.name}); note.textContent = tr("출력을 중지했습니다."); } catch (error) { note.className = "bad"; note.textContent = error.message; }
+    refresh();
+  });
+  box.append(see, stop, remove, note, image); return box;
+}
+// 내용이 바뀐 때만 다시 그린다. 매번 그리면 선택한 글자와 누르던 버튼이 사라진다.
+const drawn = {};
+function draw(id, data, nodes) { const now = JSON.stringify(data); if (drawn[id] !== now) { drawn[id] = now; $(id).replaceChildren(...nodes()); } }
+let built = "";
+async function refresh() {
+  let s; try { s = await api("state"); } catch (error) { $("summary").textContent = tr(`서비스에 연결할 수 없습니다. ${error.message}`); $("summary").className = "bad"; return; }
+  $("summary").className = s.public_ok ? "soft" : "bad";
+  $("summary").textContent = tr(s.public_ok ? "서비스가 켜져 있고 인터넷에서 접속할 수 있습니다." : "인터넷에서 접속할 수 없습니다. Tailscale 이 켜져 있는지 확인하세요.");
+  $("address").textContent = s.address;
+  draw("asks", s.requests, () => s.requests.map(r => { const d = make("div", "", "row"), line = make("div", "", "head"), b = make("button", "코드 복사", "go"); b.onclick = () => copy(r.code, b); line.append(make("div", r.code, "code"), b); d.append(make("div", `${r.name} 가 연결을 요청했습니다. 승인 화면에 이 코드를 입력하세요.`), line, make("p", "직접 연결을 누른 것이 아니면 무시하세요. 코드를 다른 사람에게 알려주지 마세요.", "soft")); return d; }));
+  draw("ais", s.connections.map(c => [c.id, day(c.used)]), () => (s.connections.length ? s.connections.map(c => { const d = make("div", "", "head"), t = make("span", c.name), b = make("button", "연결 끊기"); d.style.padding = "8px 0"; t.append(" ", make("span", `${day(c.created)} 연결, 마지막 사용 ${day(c.used)}`, "soft")); twice(b, "정말 끊을까요? 한 번 더 누르세요", async () => { await api("disconnect", {id:c.id}).catch(() => {}); refresh(); }); d.append(t, b); return d; }) : [make("span", "아직 연결된 AI 가 없습니다.", "soft")]));
+  const names = s.printers.map(p => p.name).join("\n");   // 프린터가 늘거나 줄 때만 다시 만든다. 입력하던 값이 지워지지 않게.
+  if (built !== names || !names) { $("printers").replaceChildren(...(names ? s.printers.map(printerCard) : [make("div", "아직 등록된 프린터가 없습니다. 아래에서 추가하세요.")])); if (!names && built !== "none") $("add").open = true; built = names || "none"; }
+  if (!$("new").model.options.length) $("new").model.append(...s.models.map(m => new Option(m)));
+  for (const p of s.printers) {
+    const x = p.status, head = $("head-" + p.name), busy = x && ["RUNNING", "PAUSE", "PREPARE"].includes(x.state);
+    head.replaceChildren(make("strong", p.name === p.model ? p.name : `${p.name} · ${p.model}`), make("span", x ? tr(STATES[x.state] || x.state) + (busy ? tr(`, ${x.percent}%, ${x.minutes_left}분 남음`) : "") : (p.has_code ? p.problem || "연결 중" : "접속 코드를 입력하세요"), x ? "" : "bad"));
+    $("stop-" + p.name).hidden = !busy;
+    $("spools-" + p.name).replaceChildren(...(x ? x.ams_slots : []).map(a => { const e = make("span", ""), d = make("i", "", "dot"); if (/^#/.test(a.color || "")) d.style.background = a.color; e.append(d, tr(`${a.slot}번 ${a.material || "비어 있음"}`) + (a.material && a.percent_left !== null ? ` ${a.percent_left}%` : "")); return e; }));
+  }
+  $("ntfy").checked = s.ntfy;
+  $("ntfytext").textContent = tr(s.ntfy ? `ntfy 앱에서 이 주제를 구독하세요: ${s.ntfy_topic}` : "출력이 끝나거나 멈추면 알립니다. 외부 서비스로 프린터 이름과 상태만 보냅니다.");
+}
+for (const id of ["ntfy"]) $(id).onchange = async e => { await api("switch", {name:id, on:e.target.checked}).catch(() => {}); refresh(); };
+$("copy").onclick = () => copy($("address").textContent, $("copy"));
+$("new").onsubmit = async event => {
+  event.preventDefault(); const f = event.target, note = f.querySelector("p"), save = f.querySelector("button"); save.disabled = true;
+  note.className = "soft"; note.textContent = tr("프린터에 연결하는 중…");
+  try { await api("add", {model:f.model.value, name:f.elements.name.value, ip:f.ip.value, code:f.code.value}); f.reset(); note.textContent = tr("프린터를 추가했습니다."); $("add").open = false; }
+  catch (error) { note.className = "bad"; note.textContent = error.message; }
+  save.disabled = false; refresh();
+};
+refresh(); setInterval(refresh, 3000);
+</script></body></html>
