@@ -60,10 +60,12 @@ class Cameras(dict):
 
 cameras = Cameras()
 apps = Apps()
-apps.add_html_resource(LIVE_URI, languages.with_translations(ROOT / "live.html"), title="Live camera")
+for uri in (LIVE_URI, "ui://printer/live-1.html"):  # 앱은 플러그인을 새로고침할 때까지 예전 주소를 부르므로 지우지 않는다
+    apps.add_html_resource(uri, languages.with_translations(ROOT / "live.html"), title="Live camera")
 
 
-apps.add_html_resource(MODEL_URI, languages.with_translations(ROOT / "viewer.html"), title="3D preview")
+for uri in (MODEL_URI, "ui://printer/model-1.html"):  # 앱은 플러그인을 새로고침할 때까지 예전 주소를 부르므로 지우지 않는다
+    apps.add_html_resource(uri, languages.with_translations(ROOT / "viewer.html"), title="3D preview")
 HELP_LABELS = ("프린터 설정", "설정 열기", "주소 복사", "코드 복사", "승인 코드 복사", "연결 끊기", "카메라 보기", "출력 중지", "연결 시험 후 저장", "프린터 추가", "연결 시험 후 추가", "등록 삭제")
 PIECE = 90_000  # 한 번에 보내는 글자 수. 실시간 화면 사진과 비슷한 크기라 대화 앱이 받아 준다.
 

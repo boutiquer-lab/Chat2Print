@@ -416,6 +416,15 @@ class McpTest(unittest.TestCase):
         c.close()
         return status
 
+    def test_old_screen_addresses(self):
+        """플러그인을 새로고침하지 않은 앱이 기억하는 예전 화면 주소도 열린다."""
+        async def go():
+            async with connect(self.url) as client:
+                return [(await client.read_resource(f"ui://printer/{name}.html")).contents[0].text for name in ("live-1", "live-2", "model-1", "model-2")]
+        live_1, live_2, model_1, model_2 = anyio.run(go)
+        self.assertEqual((live_1, model_1), (live_2, model_2))
+        self.assertIn("live_frame", live_1)
+
     def test_http_access(self):
         good = {"Authorization": f"Bearer {TOKEN}"}
         for path in ("/", "/wrong/mcp"):
