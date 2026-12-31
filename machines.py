@@ -18,7 +18,8 @@ class Model:
     bed: tuple       # 가장자리 여유를 뺀 최대 크기 (mm)
     machine_preset: str
     process_preset: str
-    filament_presets: dict  # AMS 가 알려주는 재질 이름 -> 프리셋. 어느 회사 제품에나 맞는 것을 고른다
+    filament_presets: dict  # AMS 가 알려주는 재질 이름 -> 프리셋. 어느 회사 제품에나 맞는 것을 고른다.
+                            # P1P 에는 일반 TPU 프리셋이 없다(HF 용은 보통 95A 에 너무 빠르다)
     tested: bool = False
     camera: bool = True     # 6000 번 포트로 JPEG 를 보내는 기종. X1 계열은 RTSP 라서 아직 안 된다
 
@@ -26,22 +27,22 @@ class Model:
 MODELS = {
     "A2L": Model("Bambu Lab A2L", (320, 310, 320),
                  "Bambu Lab A2L 0.4 nozzle", "0.20mm Standard @BBL A2L",
-                 {"PLA": "Bambu PLA Basic @BBL A2L 0.4 nozzle", "PETG": "Generic PETG @BBL A2L"}, tested=True),
+                 {"PLA": "Bambu PLA Basic @BBL A2L 0.4 nozzle", "PETG": "Generic PETG @BBL A2L", "TPU": "Generic TPU @BBL A2L"}, tested=True),
     "P1S": Model("Bambu Lab P1S", (250, 250, 250),
                  "Bambu Lab P1S 0.4 nozzle", "0.20mm Standard @BBL X1C",
-                 {"PLA": "Bambu PLA Basic @BBL P1S 0.4 nozzle", "PETG": "Generic PETG"}, tested=True),
+                 {"PLA": "Bambu PLA Basic @BBL P1S 0.4 nozzle", "PETG": "Generic PETG", "TPU": "Generic TPU"}, tested=True),
     "P1P": Model("Bambu Lab P1P", (250, 250, 250),
                  "Bambu Lab P1P 0.4 nozzle", "0.20mm Standard @BBL P1P",
                  {"PLA": "Bambu PLA Basic @BBL P1P", "PETG": "Generic PETG @BBL P1P"}),
     "X1C": Model("Bambu Lab X1 Carbon", (250, 250, 250),
                  "Bambu Lab X1 Carbon 0.4 nozzle", "0.20mm Standard @BBL X1C",
-                 {"PLA": "Bambu PLA Basic @BBL X1C", "PETG": "Generic PETG"}, camera=False),
+                 {"PLA": "Bambu PLA Basic @BBL X1C", "PETG": "Generic PETG", "TPU": "Generic TPU"}, camera=False),
     "A1": Model("Bambu Lab A1", (250, 250, 250),
                 "Bambu Lab A1 0.4 nozzle", "0.20mm Standard @BBL A1",
-                {"PLA": "Bambu PLA Basic @BBL A1", "PETG": "Generic PETG @BBL A1"}),
+                {"PLA": "Bambu PLA Basic @BBL A1", "PETG": "Generic PETG @BBL A1", "TPU": "Generic TPU @BBL A1"}),
     "A1 mini": Model("Bambu Lab A1 mini", (174, 174, 175),
                      "Bambu Lab A1 mini 0.4 nozzle", "0.20mm Standard @BBL A1M",
-                     {"PLA": "Bambu PLA Basic @BBL A1M", "PETG": "Generic PETG @BBL A1M"}),
+                     {"PLA": "Bambu PLA Basic @BBL A1M", "PETG": "Generic PETG @BBL A1M", "TPU": "Generic TPU @BBL A1M"}),
 }
 
 

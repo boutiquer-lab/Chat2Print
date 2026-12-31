@@ -30,6 +30,34 @@ class PrintCommandTest(unittest.TestCase):
         self.assertEqual(command["ams_mapping"], [2])
         self.assertEqual(command["ams_mapping2"], [{"ams_id": 0, "slot_id": 2}])
 
+    def test_ams_command_is_unchanged(self):
+        command = self.build()
+        self.assertEqual((command["use_ams"], command["extrude_cali_flag"], command["flow_cali"]), (True, 2, False))
+
+    def external(self, material, **changes):
+        package = support.folder / f"{material}.gcode.3mf"
+        with zipfile.ZipFile(PACKAGE) as old, zipfile.ZipFile(package, "w") as new:
+            for item in old.namelist():
+                new.writestr(item, old.read(item).replace(b'type="PLA"', f'type="{material}"'.encode()))
+        return printer.print_command(MACHINES["A2L"], package, "x", [printer.EXTERNAL], {**copy.deepcopy(READY), **changes})["print"]
+
+    def test_external_spool(self):
+        """A2L 은 vir_slot 255 번, P1 시리즈는 vt_tray 254 번으로 알려주지만 명령은 둘 다 255 번이다."""
+        blank = {"vt_tray": {"id": "254", "tray_type": "", "tray_color": "00000000"}}
+        for changes in ({}, blank, {"vir_slot": []}, {"vir_slot": [{"id": "255", "tray_type": "TPU", "tray_color": "112233FF"}]}):
+            with self.subTest(changes):
+                command = self.external("TPU", **changes)
+                self.assertEqual((command["use_ams"], command["ams_mapping"], command["ams_mapping2"], command["extrude_cali_flag"]),
+                                 (False, [-1], [{"ams_id": 255, "slot_id": 0}], 0))
+        self.assertEqual(self.external("PETG")["extrude_cali_flag"], 2)
+        self.assertEqual(printer.external_spool({}), (None, None))
+        self.assertEqual(printer.external_spool(blank), (None, None))
+        for changes in ({"vir_slot": [{"id": "255", "tray_type": "PLA"}]}, {"vt_tray": {"id": "254", "tray_type": "PLA"}}):
+            with self.assertRaisesRegex(ValueError, "외부 스풀이 PLA"):
+                self.external("TPU", **changes)
+        with self.assertRaises(ValueError):
+            printer.print_command(MACHINES["A2L"], PACKAGE, "x", [printer.EXTERNAL, 1], copy.deepcopy(READY))
+
     def test_can_print_after_cancel(self):
         self.build(gcode_state="FAILED", print_error=printer.CANCELLED)
 
@@ -84,6 +112,11 @@ class PartialReportTest(unittest.TestCase):
         self.assertEqual((link.status["ams"]["tray_now"], link.status["ams"]["ams"][0]["humidity"], link.status["mc_percent"]), ("2", "4", 5))
         link.merge({"ams": {"ams": [{"id": "0", "tray": [{"id": "0"}]}]}})  # 스풀을 빼면 새 목록을 따른다
         self.assertEqual(link.status["ams"]["ams"][0]["tray"], [{"id": "0"}])
+        link.merge({"vt_tray": {"id": "254", "tray_type": "TPU", "tray_color": "112233FF"}})
+        link.merge({"vt_tray": {"id": "254", "k": 0.02}})
+        self.assertEqual(printer.external_spool(link.status), ("TPU", "#112233"))
+        link.merge({"vt_tray": {"id": "254", "tray_type": ""}})  # 화면에서 재질을 지우면 잊는다
+        self.assertEqual(printer.external_spool(link.status), (None, None))
         link.merge({"ams": {"ams": []}})
         self.assertEqual(link.status["ams"]["ams"], [])
 

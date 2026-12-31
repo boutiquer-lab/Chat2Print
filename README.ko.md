@@ -21,7 +21,7 @@
 
 ## 준비물
 - 늘 켜 두는 윈도우 10 또는 11 PC (프린터와 같은 네트워크)
-- AMS, 0.4mm 노즐, PLA나 PETG를 쓰는 Bambu Lab 프린터
+- AMS, 0.4mm 노즐, PLA나 PETG를 쓰는 Bambu Lab 프린터 (TPU 95A는 외부 스풀로)
 
   | 프린터 | 상태 |
   |---|---|
@@ -30,6 +30,7 @@
 
   시험 중인 기종을 갖고 계시면 작은 물건으로 곁에서 지켜보며 해보시고 [결과를 알려주세요](https://github.com/boutiquer-lab/Chat2Print/issues). 접속 코드, 시리얼 번호, `data` 폴더는 절대 올리지 마세요.
 - PETG는 새로 추가한 기능으로 Bambu Studio의 일반 PETG 설정을 씁니다. 아직 실제 출력으로 시험하지 않았으니 작은 물건부터 해보세요.
+- 외부 스풀과 TPU 95A도 새 기능입니다. 한 색만 되고 P1P는 TPU를 쓸 수 없습니다. 아직 실제 출력으로 시험하지 않았으니 처음 몇 층은 곁에서 지켜보세요.
 - [Bambu Studio](https://bambulab.com/en/download/studio)와 [Tailscale](https://tailscale.com/download) (Tailscale은 로그인까지)
 - 사용자 지정 커넥터(MCP)를 쓸 수 있는 Claude 또는 ChatGPT 요금제
 

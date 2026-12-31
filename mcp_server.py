@@ -15,7 +15,7 @@ import zipfile
 from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import anyio
 import trimesh
@@ -153,8 +153,11 @@ mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, aut
     revocation_options=RevocationOptions(enabled=True)), instructions="""사용자의 Bambu Lab 프린터로 물건을 만들어 출력한다. 사용자가 쓰는 언어로 답한다.
 순서:
 1. printer_status 로 등록된 프린터의 이름, 상태와 AMS 에 물린 스풀을 확인한다. 사용자가 프린터나 색을 정하지 않았으면
-   지금 물린 스풀을 우리말 색 이름과 남은 양으로 보여주고 고르게 한다. PLA 와 PETG 를 쓸 수 있고,
+   지금 물린 스풀을 우리말 색 이름과 남은 양으로 보여주고 고르게 한다. AMS 에서는 PLA 와 PETG 를 쓸 수 있고,
    재질은 고른 슬롯의 스풀을 따라 자동으로 정해진다. 한 물건에 두 재질을 섞을 수 없다. PETG 는 열과 충격에 강해 생활용품에 좋다.
+   AMS 를 거치지 않고 외부 스풀을 쓰려면 filament_source="external" 과 material 을 함께 넣는다. 한 색만 된다.
+   고무처럼 휘는 물건은 material="TPU 95A" 이고, TPU 는 AMS 에 넣으면 걸리므로 외부 스풀로만 쓴다.
+   외부 스풀과 TPU 는 새 기능이라 실제 출력으로 확인하지 못했다. 첫 출력 전에 그렇게 알리고 작은 물건으로 곁에서 지켜보라고 한다.
 2. create_model 로 만든다. 여러 색이면 색마다 part 를 나눈다(최대 4색).
    tested_model 이 false 인 프린터는 아직 실제로 시험하지 않은 기종이다. 첫 출력 전에 그렇게 알리고, 작은 물건으로 시작해 곁에서 지켜보라고 한다.
 3. 미리보기, 크기, 시간, 무게를 보여주고 출력할지, 베드가 비었는지 묻는다.
@@ -164,6 +167,7 @@ mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, aut
    arrange_bed 로 원하는 구성의 베드를 새로 만드는 것이다. 바뀐 베드마다 한 번씩 부르고, 베드 1, 베드 2 처럼 번호를 붙여 구성을 보여준다.
    베드를 지워 달라면 번호 목록에서 빼면 된다. 지난 대화의 모델은 list_models 로 찾는다.
 4. 사용자가 승인하고 베드가 비었다고 답하면 start_print. 승인 없이 출력을 시작하지 않는다.
+   외부 스풀이면 필라멘트를 노즐까지 넣어 두었는지도 묻는다. 방법은 help 에 있다.
    여러 개를 출력하다 일부만 실패했으면 전체를 중지하지 말고 cancel_objects 로 그 물체만 취소하자고 한다.
    한 프린터는 한 번에 베드 하나만 출력한다. 다음 베드는 앞 출력이 끝나고 출력물을 치웠다는 답을 들은 뒤에 다시 승인받아 시작한다.
 설정하는 곳, 사용법, 할 수 있는 일, 연결 문제를 물으면 추측하지 말고 help 를 읽고 답한다.""")
@@ -180,8 +184,15 @@ class AttachedFile(BaseModel):
     file_name: str = ""
 
 
+TYPES = {"PLA": "PLA", "PETG": "PETG", "TPU 95A": "TPU"}  # 사용자에게 보이는 재질 이름 -> 프린터와 슬라이서가 쓰는 이름
+LABELS = {kind: label for label, kind in TYPES.items()}
+UNKNOWN_COLOR = "#A0A0A0"  # 프린터가 외부 스풀의 색을 모를 때 미리보기에 쓰는 회색
+Material = Annotated[Literal["PLA", "PETG", "TPU 95A"] | None, Field(description="필라멘트 재질. 외부 스풀이면 꼭 넣는다. 짐작하지 말고 사용자에게 묻는다. AMS 면 비워 둔다(스풀을 따른다). TPU 95A 는 외부 스풀로만 된다")]
+Source = Annotated[Literal["ams", "external"], Field(description="ams: AMS 슬롯의 스풀. external: AMS 를 거치지 않는 외부 스풀 하나(한 색, ams_slot 은 비운다)")]
+
+
 class Part(BaseModel):
-    ams_slot: int = Field(ge=1, le=4, description="이 부품을 출력할 AMS 슬롯 번호 (printer_status 의 slot)")
+    ams_slot: int | None = Field(None, ge=1, le=4, description="이 부품을 출력할 AMS 슬롯 번호 (printer_status 의 slot). 외부 스풀이면 비운다")
     openscad_code: str = Field(description="이 색에 해당하는 부분만 만드는 완전한 OpenSCAD 코드")
 
 
@@ -224,16 +235,41 @@ class BedItem(BaseModel):
     ams_slots: list[int] | None = Field(None, max_length=4, description="색을 바꿀 때만 쓴다. 원본 ams_slots 와 같은 순서의 새 슬롯들, 또는 전체를 한 색으로 할 슬롯 하나")
 
 
-def slot_filaments(machine, slots):
-    """슬롯들의 (재질, 색 목록). 재질은 지원하는 것이고 모두 같아야 한다."""
-    loaded = spools(printer.read_status(machine))
+def pick_slots(source, slots):
+    if source == "external":
+        if len(slots) != 1:
+            raise ValueError("외부 스풀은 하나뿐이라 한 색만 됩니다. 부품을 하나로 합치세요.")
+        return [printer.EXTERNAL]
+    if None in slots:
+        raise ValueError("AMS 로 출력하려면 ams_slot 을 넣으세요. 외부 스풀이면 filament_source 를 external 로 하세요.")
+    return slots
+
+
+def slot_filaments(machine, slots, material=None):
+    """슬롯들의 (재질, 색 목록, 알릴 말). 재질은 지원하는 것이고 모두 같아야 한다."""
+    status, wanted = printer.read_status(machine), TYPES.get(material)
+    if slots == [printer.EXTERNAL]:
+        if not wanted:
+            raise ValueError("외부 스풀에 걸린 재질을 프린터가 스스로 알지 못합니다. 사용자에게 물어 material 을 넣으세요.")
+        if wanted not in machine.materials:
+            raise ValueError(f"{machine.name}({machine.kind}) 에서는 {material} 를 아직 쓸 수 없습니다.")
+        known, color = printer.external_spool(status)
+        if known and known != wanted:
+            return wanted, [UNKNOWN_COLOR], [f"프린터에는 외부 스풀이 {known} 로 정해져 있습니다. 이대로는 출력이 시작되지 않으니, {material} 를 건 다음 "
+                                             f"프린터 화면에서 외부 스풀의 재질을 {wanted} 로 바꾸라고 안내하세요."]
+        return wanted, [color or UNKNOWN_COLOR], []
+    loaded = spools(status)
     kinds = [loaded.get(slot, (None,))[0] for slot in slots]
+    if wanted == "TPU" or any((kind or "").startswith("TPU") for kind in kinds):
+        raise ValueError("TPU 는 AMS 안에서 걸리기 쉬워 외부 스풀로만 출력합니다. filament_source 를 external, material 을 TPU 95A 로 하세요.")
     for slot, kind in zip(slots, kinds):
         if kind not in machine.materials:
-            raise ValueError(f"{machine.name} {slot}번 슬롯은 {kind or '비어 있음'}입니다. {', '.join(machine.materials)} 만 쓸 수 있습니다.")
+            raise ValueError(f"{machine.name} {slot}번 슬롯은 {kind or '비어 있음'}입니다. AMS 에서는 PLA, PETG 만 쓸 수 있습니다.")
+        if wanted and kind != wanted:
+            raise ValueError(f"{machine.name} {slot}번 슬롯은 {kind} 인데 {material} 를 골랐습니다. 슬롯이나 재질을 다시 고르세요.")
     if len(set(kinds)) > 1:
         raise ValueError("PLA 와 PETG 는 서로 잘 붙지 않아 한 물건에 섞을 수 없습니다. 같은 재질의 슬롯만 고르세요.")
-    return kinds[0], [loaded[slot][1] for slot in slots]
+    return kinds[0], [loaded[slot][1] for slot in slots], []
 
 
 def new_folder():
@@ -242,38 +278,43 @@ def new_folder():
     return folder
 
 
-def build(machine, name, parts, supports=False, **quality):
+def build(machine, name, parts, supports=False, source="ams", material=None, **quality):
     changes = process_changes(supports=supports, **quality)
-    slots = [part.ams_slot for part in parts]
+    slots = pick_slots(source, [part.ams_slot for part in parts])
     if not 1 <= len(parts) <= 4 or len(set(slots)) != len(slots):
         raise ValueError("부품은 1~4개이고 슬롯이 서로 달라야 합니다. 같은 색은 한 부품으로 합치세요.")
-    (material, colors), folder = slot_filaments(machine, slots), new_folder()
+    (kind, colors, notes), folder = slot_filaments(machine, slots, material), new_folder()
     with work_lock:
         meshes, warnings = zip(*(render_part(folder, i, p.openscad_code) for i, p in enumerate(parts, 1)))
-        return slice_meshes(machine, name, folder, meshes, slots, material, colors, changes, sum(warnings, []))
+        return slice_meshes(machine, name, folder, meshes, slots, kind, colors, changes, sum(warnings, notes))
 
 
-def build_file(machine, name, file_id, slot, scale, rotate, supports=False, **quality):
+def build_file(machine, name, file_id, slot, scale, rotate, supports=False, source="ams", material=None, **quality):
     """받은 파일의 모양을 바꾸지 않고 한 색으로 슬라이싱한다."""
-    changes, (material, colors) = process_changes(supports=supports, **quality), slot_filaments(machine, [slot])
+    changes, slots = process_changes(supports=supports, **quality), pick_slots(source, [slot])
+    kind, colors, warnings = slot_filaments(machine, slots, material)
     mesh, source = inbox.get(file_id)
-    mesh, warnings = importer.place(mesh, scale, rotate), []
+    mesh = importer.place(mesh, scale, rotate)
     if max(mesh.extents) < 5:
         warnings.append("모델이 5mm 보다 작습니다. 단위가 인치나 미터일 수 있으니 사용자에게 원하는 크기를 묻고 scale 을 쓰세요.")
     if not mesh.is_watertight:
         warnings.append("모델에 뚫린 곳이 있습니다. 슬라이싱은 되었지만 3D 화면에서 빠진 벽이 없는지 확인하세요.")
     with work_lock:
-        return slice_meshes(machine, name, new_folder(), [mesh], [slot], material, colors, changes, warnings,
+        return slice_meshes(machine, name, new_folder(), [mesh], slots, kind, colors, changes, warnings,
                             source_file=source["file_name"], scale=scale, rotate=list(rotate))
 
 
-def item_slots(machine, item, info, loaded):
+def item_slots(machine, item, info, loaded, external):
     """이 베드에서 쓸 슬롯들. 색이 말없이 바뀌지 않도록, 원본과 달라졌으면 다시 고르게 한다."""
     old = info["ams_slots"]
+    if external:
+        return [printer.EXTERNAL] * len(old)
     if item.ams_slots:
         if len(item.ams_slots) not in (1, len(old)) or not all(1 <= s <= 4 for s in item.ams_slots):
             raise ValueError(f"'{info['name']}' 의 ams_slots 는 1개나 {len(old)}개이고 1~4 여야 합니다.")
         return item.ams_slots if len(item.ams_slots) == len(old) else item.ams_slots * len(old)
+    if old == [printer.EXTERNAL]:
+        raise ValueError(f"'{info['name']}' 은 외부 스풀용입니다. AMS 로 출력하려면 ams_slots 를, 모두 외부 스풀로 하려면 filament_source 를 external 로 넣으세요.")
     if info["printer"] != machine.name:
         raise ValueError(f"'{info['name']}' 은 {info['printer']} 용으로 만들었습니다. {machine.name} 에서 쓸 색을 정해 ams_slots 를 넣으세요.")
     if [loaded.get(s, (None, None))[1] for s in old] != info["colors"]:
@@ -281,24 +322,30 @@ def item_slots(machine, item, info, loaded):
     return old
 
 
-def build_bed(machine, name, items, supports=None, layer_height=None, infill_percent=None, walls=None):
+def build_bed(machine, name, items, supports=None, layer_height=None, infill_percent=None, walls=None, source=None, material=None):
     """이미 만든 모델의 물체들을 골라 새 베드 하나로 슬라이싱한다. 원본은 그대로 둔다."""
-    loaded, pieces, names, infos = spools(printer.read_status(machine)), [], [], []
-    for item in items:
+    loaded, pieces, names = spools(printer.read_status(machine)), [], []
+    infos = [json.loads((model_folder(item.source_model_id) / "info.json").read_text(encoding="utf-8")) for item in items]
+    old = next((info for info in infos if "ams_slots" not in info), None)
+    if old:
+        raise ValueError(f"'{old['name']}' 은 예전 버전에서 만들어 옮길 수 없습니다. 다시 만드세요.")
+    if source is None:  # 따로 정하지 않으면 원본을 따른다
+        source = "external" if all(i["ams_slots"] == [printer.EXTERNAL] and not item.ams_slots for i, item in zip(infos, items)) else "ams"
+    if source == "external" and not material:
+        kinds = {i.get("material") for i in infos}
+        if len(kinds) > 1:
+            raise ValueError("원본들의 재질이 서로 다릅니다. 외부 스풀에 걸 재질을 사용자에게 물어 material 을 넣으세요.")
+        material = kinds.pop()
+    for item, info in zip(items, infos):
         folder = model_folder(item.source_model_id)
-        info = json.loads((folder / "info.json").read_text(encoding="utf-8"))
-        if "ams_slots" not in info:
-            raise ValueError(f"'{info['name']}' 은 예전 버전에서 만들어 옮길 수 없습니다. 다시 만드세요.")
-        chosen = arrange.take(folder, item.objects, item_slots(machine, item, info, loaded))
+        chosen = arrange.take(folder, item.objects, item_slots(machine, item, info, loaded, source == "external"))
         pieces += chosen * item.copies
         names += [info["name"]] * (len(chosen) * item.copies)
-        infos.append(info)
         if len(pieces) > 200 or sum(len(m.faces) for p in pieces for m in p.values()) > importer.MAX_TRIANGLES:
             raise ValueError("한 베드에 놓기에는 물체가 너무 많거나 세밀합니다. 베드를 나누세요.")
     slots = sorted({slot for piece in pieces for slot in piece})
-    material, colors = slot_filaments(machine, slots)
+    kind, colors, warnings = slot_filaments(machine, slots, material)
     old = [(float(i.get("layer_height", 0.2)), int(str(i.get("infill", 15)).rstrip("%")), int(i.get("walls", 2)), bool(i.get("supports"))) for i in infos]
-    warnings = []
     if len(set(old)) > 1 and None in (supports, layer_height, infill_percent, walls):
         warnings.append("원본들의 출력 설정이 달라, 따로 정하지 않은 값은 가장 곱고 튼튼한 쪽으로 맞췄습니다. 시간이 늘 수 있습니다.")
     heights, infills, wall_counts, supported = zip(*old)
@@ -309,7 +356,7 @@ def build_bed(machine, name, items, supports=None, layer_height=None, infill_per
         raise ValueError(f"물체 {len(pieces)}개가 {machine.name} 의 한 베드에 다 들어가지 않습니다. 일부를 다른 베드로 나누세요.")
     meshes = [trimesh.util.concatenate([p[slot] for p in placed if slot in p]) for slot in slots]
     with work_lock:
-        return slice_meshes(machine, name, new_folder(), meshes, slots, material, colors, changes, warnings,
+        return slice_meshes(machine, name, new_folder(), meshes, slots, kind, colors, changes, warnings,
                             names=[(n, arrange.bounds_of(p)) for n, p in zip(names, placed)],
                             made_from=[{"from": i.source_model_id, "objects": i.objects or "all", "copies": i.copies} for i in items])
 
@@ -317,7 +364,7 @@ def build_bed(machine, name, items, supports=None, layer_height=None, infill_per
 def recent_models(count):
     files = sorted(MODELS.glob("*/info.json"), key=lambda f: f.stat().st_mtime, reverse=True)[:count]
     infos = [json.loads(f.read_text(encoding="utf-8")) for f in files]
-    keys = ("model_id", "name", "printer", "size_mm", "minutes", "grams", "material", "ams_slots", "colors")
+    keys = ("model_id", "name", "printer", "size_mm", "minutes", "grams", "material", "filament_source", "ams_slots", "colors")
     return [{"made": time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime)), **{k: i[k] for k in keys if k in i},
              "object_count": i.get("object_count")} for f, i in zip(files, infos)]
 
@@ -357,7 +404,7 @@ def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes
             "minutes": round(float(values["prediction"]) / 60), "grams": float(values["weight"]),
             "ams_slots": slots, "colors": colors, "color_changes": max(swaps - 1, 0), "supports": "enable_support" in changes,
             "layer_height": changes["layer_height"], "infill": changes["sparse_infill_density"], "walls": changes["wall_loops"],
-            "material": material, "separate_pieces_per_part": [int(m.body_count) for m in meshes],
+            "material": LABELS.get(material, material), "filament_source": "external" if slots == [printer.EXTERNAL] else "ams", "separate_pieces_per_part": [int(m.body_count) for m in meshes],
             "watertight": all(m.is_watertight for m in meshes), "warnings": warnings[:10], **extra}
     separate = offset is not None and len(objects) > 1 and values.get("label_object_enabled") == "true" \
         and set(skip_ids) == {str(n) for n in range(1, len(objects) + 1)}
@@ -369,11 +416,13 @@ def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes
 
 def summarize_status(status):
     unit = next((u for u in status["ams"].get("ams", []) if u["id"] == "0"), {"tray": []})
+    kind, color = printer.external_spool(status)
     return {"state": status["gcode_state"], "error": status.get("print_error") or None,
             "job": status.get("subtask_name"), "percent": status.get("mc_percent"),
             "minutes_left": status.get("mc_remaining_time"),
             "layer": f"{status.get('layer_num')}/{status.get('total_layer_num')}",
             "nozzle_c": status.get("nozzle_temper"), "bed_c": status.get("bed_temper"),
+            "external_spool": {"material_set_on_printer": LABELS.get(kind, kind), "color": color},
             "ams_slots": [{"slot": int(t["id"]) + 1, "material": t.get("tray_type") or None,
                            "brand": t.get("tray_sub_brands"), "color": "투명" if t.get("tray_color", "").endswith("00") and len(t["tray_color"]) == 8
                            else "#" + t.get("tray_color", "")[:6],
@@ -393,19 +442,21 @@ def all_status():
     return result
 
 
-def launch(model_id, bed_is_clear):
+def launch(model_id, bed_is_clear, external_loaded=False):
     folder = model_folder(model_id)
     if not bed_is_clear:
         raise ValueError("사용자에게 베드가 비어 있는지 먼저 확인하세요.")
     info = json.loads((folder / "info.json").read_text(encoding="utf-8"))
     if "ams_slots" not in info:
         raise ValueError("예전 버전에서 만든 모델입니다. create_model 로 다시 만드세요.")
-    machine = pick(info["printer"])
+    machine, external = pick(info["printer"]), info["ams_slots"] == [printer.EXTERNAL]
+    if external and not external_loaded:
+        raise ValueError(f"외부 스풀로 출력하는 모델입니다. 사용자에게 {info['material']} 를 외부 스풀에 걸고 노즐까지 넣었는지 확인하세요. 방법은 help 에 있습니다.")
     package, name = folder / "model.gcode.3mf", f"ai_{model_id}.gcode.3mf"
     with print_lock:
         status, slots = printer.read_status(machine), info["ams_slots"]
         printer.print_command(machine, package, name, slots, status)  # 업로드 전에 거부
-        if [spools(status)[slot][1] for slot in slots] != info["colors"]:
+        if not external and [spools(status)[slot][1] for slot in slots] != info["colors"]:
             raise ValueError("모델을 만든 뒤 AMS 스풀이 바뀌었습니다. printer_status 를 다시 보고 새로 만드세요.")
         printer.upload(machine, package, name)
         state = printer.start_print(machine, package, name, slots)
@@ -458,12 +509,15 @@ async def run(function, *args):
 async def create_model(printer_name: PrinterName, name: str, parts: list[Part], supports: bool = False,
                        layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
                        infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
-                       walls: Annotated[int, Field(ge=1, le=10)] = 2) -> list:
-    """OpenSCAD 로 3D 모델을 만들고 그 프린터(0.4mm 노즐)와 고른 슬롯의 재질(PLA 나 PETG)에 맞춰 슬라이싱한다. 출력은 하지 않는다.
+                       walls: Annotated[int, Field(ge=1, le=10)] = 2,
+                       filament_source: Source = "ams", material: Material = None) -> list:
+    """OpenSCAD 로 3D 모델을 만들고 그 프린터(0.4mm 노즐)와 고른 슬롯이나 외부 스풀의 재질(PLA, PETG, TPU 95A)에 맞춰 슬라이싱한다. 출력은 하지 않는다.
     parts 는 색마다 하나씩이다. 한 색이면 1개, 최대 4색이며 각 부품에 AMS 슬롯을 지정한다.
     모든 부품은 같은 좌표계를 쓰고 조립된 위치 그대로 만든다. 색이 맞닿는 곳은 difference() 로 파내어 겹치지 않게 한다.
     한 층에 색이 여럿이면 층마다 필라멘트를 바꾸느라 시간과 버리는 양이 크게 는다. 글자나 무늬는 윗면에
     0.6~1mm 깊이로만 넣거나 색을 높이별로 쌓아 color_changes 를 줄인다. 색 부분의 폭은 0.8mm 이상으로 한다.
+    외부 스풀(filament_source="external")은 한 색이라 part 가 하나고 material 을 꼭 넣는다. AMS 는 material 을 비워 둔다.
+    TPU 95A 는 고무처럼 휜다. 말랑하게 하려면 벽과 인필을 줄이고(walls 2, 인필 10~15), 단단하게 하려면 늘린다. 가는 기둥과 서포트는 피한다.
     layer_height(mm): 0.2 기본, 곱게 0.12 나 0.08, 빠르게 0.28. infill_percent: 15 기본, 튼튼하게 30~50.
     walls: 벽 겹 수, 2 기본(한 겹 약 0.42mm). 힘을 받는 물건은 인필보다 walls 를 3~4 로 늘리는 것이 효과적이다.
     사용자가 말하지 않으면 기본값을 쓰고, 바꾸면 시간과 무게가 어떻게 달라지는지 알려준다.
@@ -474,7 +528,7 @@ async def create_model(printer_name: PrinterName, name: str, parts: list[Part], 
     사용자에게는 돌려 볼 수 있는 3D 화면이 자동으로 뜬다.
     결과의 미리보기가 의도와 맞는지 확인하고 틀리면 고쳐서 다시 만든다.
     그다음 사용자에게 크기, 시간, 무게, 재질, 색을 알려주고 출력할지 묻는다."""
-    info, preview = await run(partial(build, layer_height=layer_height, infill_percent=infill_percent, walls=walls),
+    info, preview = await run(partial(build, layer_height=layer_height, infill_percent=infill_percent, walls=walls, source=filament_source, material=material),
                               await run(pick, printer_name), name, parts, supports)
     return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
 
@@ -497,18 +551,21 @@ async def receive_file(file: AttachedFile) -> dict:
 
 @mcp.tool(title="Prepare a file for printing", meta={"ui": {"resourceUri": MODEL_URI}},
           annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
-async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_slot: Annotated[int, Field(ge=1, le=4)],
+async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_slot: Annotated[int, Field(ge=1, le=4)] | None = None,
                        scale: Annotated[float, Field(gt=0, le=1000)] = 1,
                        rotate_x: float = 0, rotate_y: float = 0, rotate_z: float = 0, supports: bool = False,
                        layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
                        infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
-                       walls: Annotated[int, Field(ge=1, le=10)] = 2) -> list:
-    """받아 둔 사용자의 3D 파일을 모양 그대로 한 색(PLA 나 PETG)으로 슬라이싱한다. 출력은 하지 않는다. 다음은 create_model 과 같다.
+                       walls: Annotated[int, Field(ge=1, le=10)] = 2,
+                       filament_source: Source = "ams", material: Material = None) -> list:
+    """받아 둔 사용자의 3D 파일을 모양 그대로 한 색(PLA, PETG, TPU 95A)으로 슬라이싱한다. 출력은 하지 않는다. 다음은 create_model 과 같다.
+    AMS 면 ams_slot 을, 외부 스풀이면 filament_source="external" 과 material 을 넣는다.
     파일 안의 색과 슬라이서 설정은 쓰지 않는다. 3MF 에 여러 물체가 있으면 놓인 위치 그대로 모두 출력된다.
     미리보기에서 떠 있거나 넘어질 자세면 rotate_x/y/z(도)로 넓고 평평한 면이 바닥에 오게 하고 다시 부른다.
     45도 넘게 뜬 부분이 있으면 supports=true. scale 은 사용자가 크기를 바꾸라고 했거나 단위가 틀린 것이 확인됐을 때만 바꾼다(인치면 25.4).
     크기, 시간, 무게, 색, warnings 를 알려주고 출력할지 묻는다."""
-    info, preview = await run(partial(build_file, supports=supports, layer_height=layer_height, infill_percent=infill_percent, walls=walls),
+    info, preview = await run(partial(build_file, supports=supports, layer_height=layer_height, infill_percent=infill_percent, walls=walls,
+                                      source=filament_source, material=material),
                               await run(pick, printer_name), name, file_id, ams_slot, scale, (rotate_x, rotate_y, rotate_z))
     return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
 
@@ -518,17 +575,19 @@ async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_s
 async def arrange_bed(printer_name: PrinterName, name: str, items: Annotated[list[BedItem], Field(min_length=1, max_length=20)],
                       supports: bool | None = None, layer_height: Annotated[float, Field(ge=0.08, le=0.28)] | None = None,
                       infill_percent: Annotated[int, Field(ge=0, le=100)] | None = None,
-                      walls: Annotated[int, Field(ge=1, le=10)] | None = None) -> list:
+                      walls: Annotated[int, Field(ge=1, le=10)] | None = None,
+                      filament_source: Source | None = None, material: Material = None) -> list:
     """이미 만든 모델의 물체들을 골라 새 베드(플레이트) 하나를 만들고 슬라이싱한다. 서로 겹치지 않게 자동으로 놓는다. 출력은 하지 않는다.
     items 에는 그 베드에 놓을 것을 전부 적는다. 원본은 바뀌지 않고, 결과는 새 model_id 다.
     - 물체를 새 베드로 빼기: 뺄 물체만으로 한 번, 남은 물체만으로 한 번, 두 번 부른다. 물체 번호는 결과나 show_model 의 objects 에 있다.
     - 베드에 추가: 그 베드의 model_id 와 추가할 모델을 함께 적는다. 빼기: 남길 물체 번호만 적는다. 개수: copies.
-    - 다른 프린터로 옮기거나 색을 바꾸려면 ams_slots 를 적는다.
+    - 다른 프린터로 옮기거나 색을 바꾸려면 ams_slots 를 적는다. 외부 스풀로 바꾸려면 filament_source="external" 과 material 을 넣는다. 비우면 원본을 따른다.
     층 높이, 속 채움, 벽, 서포트는 비워 두면 원본을 따른다. 한 베드에는 한 재질, 최대 4색이다.
     색이 다른 물체는 베드를 나누면 색 교체로 버리는 필라멘트가 준다.
     위에서 볼 때 겹치거나 맞닿은 조각은 한 물체로 본다. 나눠지지 않으면 create_model 로 따로 만든다.
     결과를 확인하고 베드의 구성, 시간, 무게, warnings 를 알려준 다음 출력할지 묻는다."""
-    info, preview = await run(build_bed, await run(pick, printer_name), name, items, supports, layer_height, infill_percent, walls)
+    info, preview = await run(build_bed, await run(pick, printer_name), name, items, supports, layer_height, infill_percent, walls,
+                              filament_source, material)
     return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
 
 
@@ -549,7 +608,8 @@ async def help() -> str:
 
 @mcp.tool(title="Printer status", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def printer_status() -> dict:
-    """등록된 모든 프린터의 이름, 기종, 현재 상태, 진행률, AMS 슬롯별 재질과 색을 읽는다."""
+    """등록된 모든 프린터의 이름, 기종, 현재 상태, 진행률, AMS 슬롯별 재질과 색을 읽는다.
+    external_spool 은 프린터 화면에서 정해 둔 값일 뿐이라, 비어 있거나 실제로 걸린 것과 다를 수 있다."""
     return await run(all_status)
 
 
@@ -562,10 +622,11 @@ async def camera_photo(printer_name: PrinterName) -> list:
 
 
 @mcp.tool(title="Start printing", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
-async def start_print(model_id: str, bed_is_clear: bool) -> dict:
-    """create_model 로 만든 모델의 실제 출력을, 만들 때 고른 프린터와 AMS 슬롯으로 시작한다. 되돌릴 수 없다.
-    사용자가 이 모델의 출력을 명시적으로 승인하고, 베드가 비었다고 직접 말한 경우에만 호출한다."""
-    return await run(launch, model_id, bed_is_clear)
+async def start_print(model_id: str, bed_is_clear: bool, external_spool_loaded: bool = False) -> dict:
+    """create_model 로 만든 모델의 실제 출력을, 만들 때 고른 프린터와 AMS 슬롯(또는 외부 스풀)으로 시작한다. 되돌릴 수 없다.
+    사용자가 이 모델의 출력을 명시적으로 승인하고, 베드가 비었다고 직접 말한 경우에만 호출한다.
+    filament_source 가 external 인 모델은 사용자가 그 재질을 외부 스풀에 걸고 노즐까지 넣었다고 직접 말한 경우에만 external_spool_loaded=true 로 한다."""
+    return await run(launch, model_id, bed_is_clear, external_spool_loaded)
 
 
 @mcp.tool(title="Cancel some objects", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))

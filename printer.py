@@ -65,7 +65,10 @@ class Printer:
     def merge(self, report):
         """P1 시리즈는 바뀐 것만 보낸다. ams 의 일부만 왔을 때 이미 아는 스풀 목록을 잃지 않게 한다."""
         new, old = report.get("ams"), self.status.get("ams", {})
+        spool = self.status.get("vt_tray")
         self.status.update(report)
+        if isinstance(spool, dict) and isinstance(report.get("vt_tray"), dict) and report["vt_tray"].get("tray_type") != "":
+            self.status["vt_tray"] = {**spool, **report["vt_tray"]}
         if isinstance(new, dict):
             known = {unit["id"]: unit for unit in old.get("ams", [])}
             units = [{**known.get(unit["id"], {}), **unit} for unit in new["ams"]] if "ams" in new else old.get("ams", [])
@@ -164,11 +167,22 @@ def upload(machine, package, name):
         raise OSError(f"업로드가 완전하지 않습니다 ({size} 바이트)")
 
 
+EXTERNAL = 0  # AMS 슬롯(1~4) 대신 외부 스풀을 뜻하는 번호
+
+
+def external_spool(status):
+    """프린터 화면에서 정해 둔 외부 스풀의 (재질, 색). 정하지 않았으면 None. 프린터가 스풀을 직접 알아본 것은 아니다."""
+    spools = status.get("vir_slot") or [status.get("vt_tray")]  # A2L 은 vir_slot, P1 시리즈는 vt_tray
+    spool = next((s for s in spools if s and str(s.get("id")) == "255"), spools[0]) or {}
+    kind = spool.get("tray_type") or None
+    return kind, "#" + spool["tray_color"][:6] if kind and spool.get("tray_color") else None
+
+
 CANCELLED = 0x0300400C  # 사용자가 이전 출력을 취소한 기록. 다음 출력을 막지 않는다.
 
 
 def print_command(machine, package, name, slots, status):
-    """검사를 통과한 경우에만 출력 명령을 만든다. slots 는 필라멘트 번호 순서의 AMS 슬롯(1~4)."""
+    """검사를 통과한 경우에만 출력 명령을 만든다. slots 는 필라멘트 번호 순서의 AMS 슬롯(1~4), 외부 스풀이면 [EXTERNAL]."""
     if status["gcode_state"] not in ("IDLE", "FINISH", "FAILED"):
         raise RuntimeError(f"프린터가 사용 중입니다 ({status['gcode_state']})")
     if status.get("print_error") not in (None, 0, CANCELLED):
@@ -184,22 +198,33 @@ def print_command(machine, package, name, slots, status):
         raise ValueError("파일의 색 수와 AMS 슬롯 지정이 맞지 않습니다")
     if float(settings["nozzle_diameter"][0]) != float(status["nozzle_diameter"]):
         raise ValueError(f"노즐 크기가 다릅니다 (프린터 {status['nozzle_diameter']}mm)")
+    external = EXTERNAL in slots
+    if external and len(slots) > 1:
+        raise ValueError("외부 스풀은 AMS 슬롯과 함께 쓸 수 없습니다")
     unit = next((u for u in status["ams"].get("ams", []) if u["id"] == "0"), None)
     trays = {int(t["id"]) + 1: t.get("tray_type") for t in unit["tray"]} if unit else {}
     for filament in filaments:
+        if external:
+            known = external_spool(status)[0]
+            if known and known != filament.get("type"):
+                raise ValueError(f"프린터에 외부 스풀이 {known}(으)로 정해져 있는데 파일은 {filament.get('type')}입니다. "
+                                 f"걸어 둔 필라멘트를 확인하고, 프린터 화면에서 외부 스풀의 재질을 {filament.get('type')}(으)로 바꾸세요.")
+            continue
         slot = slots[int(filament.get("id")) - 1]
         if trays.get(slot) != filament.get("type"):
             raise ValueError(f"{slot}번 슬롯은 {trays.get(slot) or '비어 있음'}, 파일은 {filament.get('type')}입니다")
+    # 외부 스풀은 Bambu Studio 와 같은 형식으로 보낸다: ams_mapping 은 -1, 스풀은 ams_mapping2 의 255 번이다.
+    feed = {"use_ams": False, "ams_mapping": [-1], "ams_mapping2": [{"ams_id": 255, "slot_id": 0}]} if external else {
+        "use_ams": True, "ams_mapping": [s - 1 for s in slots], "ams_mapping2": [{"ams_id": 0, "slot_id": s - 1} for s in slots]}
+    soft = any(f.get("type") == "TPU" for f in filaments)  # TPU 는 자동 압출 보정이 되지 않는다
     job = str(int(time.time() * 1000) % 2_147_483_647 or 1)
     return {"print": {
         "sequence_id": "20000", "command": "project_file", "param": "Metadata/plate_1.gcode",
         "url": f"ftp://{name}", "file": name, "md5": md5, "subtask_name": name.removesuffix(".gcode.3mf"),
         "bed_type": "auto", "timelapse": False, "bed_leveling": True, "auto_bed_leveling": 1,
-        "flow_cali": False, "extrude_cali_flag": 2, "extrude_cali_manual_mode": 0, "nozzle_offset_cali": 0,
+        "flow_cali": False, "extrude_cali_flag": 0 if soft else 2, "extrude_cali_manual_mode": 0, "nozzle_offset_cali": 0,
         "vibration_cali": True, "layer_inspect": False,
-        "use_ams": True, "ams_mapping": [s - 1 for s in slots],
-        "ams_mapping2": [{"ams_id": 0, "slot_id": s - 1} for s in slots],
-        "profile_id": "0", "project_id": job, "subtask_id": job, "task_id": job}}
+        **feed, "profile_id": "0", "project_id": job, "subtask_id": job, "task_id": job}}
 
 
 def start_print(machine, package, name, slots):

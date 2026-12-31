@@ -265,6 +265,100 @@ class McpTest(unittest.TestCase):
     def test_petg_p1s(self):
         self.petg("P1S")
 
+    def outside(self, *codes, printer_name="A2L", **extra):
+        return self.call("create_model", printer_name=printer_name, name="시험", filament_source="external",
+                         parts=[{"openscad_code": code} for code in codes], **extra)
+
+    def tpu(self, kind):
+        """TPU 95A: 외부 스풀로만, Bambu Studio 의 온도와 느린 속도 그대로, 출력 명령까지."""
+        machine = MACHINES.get(kind) or machines.Machine(kind, kind, "192.0.2.9", "TEST0000000X")
+        with mock.patch.dict(MACHINES, {kind: machine}):
+            info = self.info(self.outside("cube([30,30,4]);", printer_name=kind, material="TPU 95A"))
+            self.assertEqual((info["material"], info["filament_source"], info["ams_slots"], info["warnings"]), ("TPU 95A", "external", [0], []))
+            package = mcp_server.MODELS / info["model_id"] / "model.gcode.3mf"
+            with zipfile.ZipFile(package) as z:
+                settings = json.loads(z.read("Metadata/project_settings.config"))
+                code = z.read("Metadata/plate_1.gcode").decode().split("; EXECUTABLE_BLOCK_START")[-1]
+            preset = json.loads((machine.presets / "filament-TPU.json").read_text(encoding="utf-8"))
+            self.assertEqual((settings["filament_type"], preset["filament_type"]), (["TPU"], ["TPU"]))
+            self.assertIn(f"{machine.model} 0.4 nozzle", preset["compatible_printers"])
+            limit = float(settings["filament_max_volumetric_speed"][0])
+            self.assertEqual(limit, float(preset["filament_max_volumetric_speed"][0]))
+            self.assertLessEqual(limit, 4)
+            self.assertIn(int(preset["nozzle_temperature"][0]), {int(t) for t in re.findall(r"^\s*M10[49] S(\d+)", code, re.M)})
+            beds = {int(t) for t in re.findall(r"^\s*M1[49]0 S(\d+)", code, re.M) if int(t)}
+            self.assertIn(int(preset["textured_plate_temp"][0]), beds)
+            self.assertLessEqual(max(beds), 60)
+            pla = self.info(self.make((1, "cube([30,30,4]);"), printer_name=kind))
+            print(kind, "TPU", info["minutes"], "분, PLA", pla["minutes"], "분", limit, "mm3/s", sorted(beds))
+            self.assertGreater(info["minutes"], pla["minutes"])
+            command = printer.print_command(machine, package, "x", [0], READY)["print"]
+            self.assertEqual((command["use_ams"], command["ams_mapping"]), (False, [-1]))
+            self.assertFalse(self.call("show_model", model_id=info["model_id"]).is_error)
+
+    def test_tpu_a2l(self):
+        self.tpu("A2L")
+
+    def test_tpu_p1s(self):
+        self.tpu("P1S")
+
+    def test_tpu_a1(self):
+        self.tpu("A1")
+
+    def test_tpu_a1_mini(self):
+        self.tpu("A1 mini")
+
+    def test_tpu_x1c(self):
+        self.tpu("X1C")
+
+    def test_external_rules(self):
+        cube, tpu = "cube(10);", copy.deepcopy(READY)
+        tpu["ams"]["ams"][0]["tray"][0]["tray_type"] = "TPU"
+        p1p = machines.Machine("P1P", "P1P", "192.0.2.9", "TEST0000000X")
+        with mock.patch.dict(MACHINES, {"P1P": p1p}):
+            for result, reason in ((self.outside(cube), "material 을 넣으세요"), (self.outside(cube, cube, material="PLA"), "한 색만"),
+                                   (self.outside(cube, printer_name="P1P", material="TPU 95A"), "아직 쓸 수 없습니다"),
+                                   (self.make((1, cube), material="TPU 95A"), "외부 스풀로만"), (self.make((1, cube), material="PETG"), "PLA 인데 PETG"),
+                                   (self.make((None, cube)), "ams_slot 을 넣으세요")):
+                self.assertTrue(result.is_error)
+                self.assertIn(reason, result.content[0].text)
+        self.fakes["read_status"].return_value = tpu
+        self.assertIn("외부 스풀로만", self.make((1, cube)).content[0].text)
+
+    def test_external_start(self):
+        """노즐까지 넣었다는 답 없이는 시작하지 않고, 프린터에 다른 재질로 정해져 있으면 거부한다."""
+        wrong = {**copy.deepcopy(READY), "vir_slot": [{"id": "255", "tray_type": "PLA", "tray_color": "F7D959FF"}]}
+        self.fakes["read_status"].return_value = wrong
+        info = self.info(self.outside("cube([20,20,2]); translate([30,0,0]) cube([10,10,2]);", material="TPU 95A"))
+        self.assertIn("외부 스풀이 PLA", info["warnings"][0])
+        start = {"model_id": info["model_id"], "bed_is_clear": True}
+        self.assertIn("노즐까지", self.call("start_print", **start).content[0].text)
+        self.assertIn("외부 스풀이 PLA", self.call("start_print", **start, external_spool_loaded=True).content[0].text)
+        self.fakes["upload"].assert_not_called()
+        self.assertEqual(json.loads(self.call("printer_status").content[0].text)["A2L"]["external_spool"], {"material_set_on_printer": "PLA", "color": "#F7D959"})
+        right = copy.deepcopy(wrong)
+        right["vir_slot"][0].update(tray_type="TPU", tray_color="112233FF")
+        self.fakes["read_status"].return_value = right
+        self.assertFalse(self.call("start_print", **start, external_spool_loaded=True).is_error)
+        self.assertEqual(self.fakes["start_print"].call_args.args[3], [0])
+        # 베드를 다시 구성해도 외부 스풀과 재질을 따른다
+        bed = self.info(self.bed((info["model_id"], [2], 3)))
+        self.assertEqual((bed["material"], bed["filament_source"], bed["object_count"], bed["colors"]), ("TPU 95A", "external", 3, ["#112233"]))
+        moved = self.info(self.bed((info["model_id"], [2], 1, [3])))
+        self.assertEqual((moved["material"], moved["filament_source"], moved["ams_slots"]), ("PLA", "ams", [3]))
+        pla = self.info(self.make((1, "cube(10);")))
+        self.assertIn("외부 스풀용입니다", self.bed((info["model_id"],), (pla["model_id"],)).content[0].text)
+        self.assertIn("서로 다릅니다", self.bed((info["model_id"],), (pla["model_id"],), filament_source="external").content[0].text)
+        both = self.info(self.bed((info["model_id"],), (pla["model_id"],), filament_source="external", material="TPU 95A"))
+        self.assertEqual((both["object_count"], both["material"]), (3, "TPU 95A"))
+
+    def test_external_file(self):
+        """받은 파일도 외부 스풀로 준비한다."""
+        with mock.patch.object(mcp_server.inbox, "get", return_value=(trimesh.creation.box((20, 20, 5)), {"file_name": "x.stl"})):
+            info = self.info(self.call("import_model", printer_name="P1S", name="파일", file_id="x", filament_source="external", material="PETG"))
+            self.assertEqual((info["material"], info["filament_source"]), ("PETG", "external"))
+            self.assertIn("ams_slot 을 넣으세요", self.call("import_model", printer_name="P1S", name="파일", file_id="x").content[0].text)
+
     def bed(self, *items, printer_name="A2L", **extra):
         return self.call("arrange_bed", printer_name=printer_name, name="베드", items=[dict(zip(("source_model_id", "objects", "copies", "ams_slots"), i)) for i in items], **extra)
 
@@ -372,7 +466,7 @@ class McpTest(unittest.TestCase):
         odd = copy.deepcopy(READY)
         odd["ams"]["ams"][0]["tray"][0]["tray_type"] = "PETG-CF"
         self.fakes["read_status"].return_value = odd
-        self.assertIn("PETG-CF입니다. PLA, PETG 만", self.make((1, "cube(9);")).content[0].text)
+        self.assertIn("PETG-CF입니다. AMS 에서는 PLA, PETG 만", self.make((1, "cube(9);")).content[0].text)
         self.fakes["read_status"].return_value = READY
         self.assertIn("서로 달라야", self.make((1, "cube(9);"), (1, "cube(9);")).content[0].text)
         self.assertTrue(self.call("start_print", model_id="../../x", bed_is_clear=True).is_error)
