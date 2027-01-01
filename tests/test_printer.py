@@ -69,6 +69,73 @@ class PrintCommandTest(unittest.TestCase):
             print("거부:", caught.exception)
 
 
+class FilamentTest(unittest.TestCase):
+    """넣기와 빼기. 프린터가 대기 중이고 비어 있으면 tray_now 255, 센서 0 이다 (실제 A2L 에서 확인)."""
+
+    def status(self, now="255", sensor=0, **changes):
+        status = {**copy.deepcopy(READY), "ams_status": 0, "hw_switch_state": sensor, **changes}
+        status["ams"] |= {"tray_now": now, "tray_exist_bits": "7"}
+        for tray, low, high in zip(status["ams"]["ams"][0]["tray"], (190, 230, 190), (230, 260, 230)):
+            tray |= {"nozzle_temp_min": str(low), "nozzle_temp_max": str(high)}
+        return status
+
+    def command(self, slot, **status):
+        command = printer.filament_command(self.status(**status), slot)["print"]
+        self.assertEqual(command["command"], "ams_change_filament")
+        return tuple(command[k] for k in ("ams_id", "slot_id", "target", "curr_temp", "tar_temp"))
+
+    def test_load(self):
+        self.assertEqual(self.command(3), (0, 2, 2, -1, -1))
+        self.assertEqual(self.command(1), (0, 0, 0, -1, -1))
+        self.assertEqual(self.command(2, now="0", sensor=1), (0, 1, 1, 210, 245))
+
+    def test_unload(self):
+        self.assertEqual(self.command(None, now="1", sensor=1), (0, 255, 255, 245, 245))
+        self.assertEqual(self.command(None, now="254", sensor=1), (255, 255, 255, 210, 210))
+        tpu = {"vir_slot": [{"id": "255", "tray_type": "TPU", "nozzle_temp_min": "200", "nozzle_temp_max": "250"}]}
+        self.assertEqual(self.command(None, now="255", sensor=1, **tpu), (255, 255, 255, 225, 225))
+
+    def test_refusals(self):
+        for slot, status, words in ((4, {}, "비어"), (None, {}, "뺄 것이"), (1, {"now": "0", "sensor": 1}, "이미"), (1, {"now": "254", "sensor": 1}, "외부 스풀"),
+                                    (1, {"gcode_state": "RUNNING"}, "사용 중"), (None, {"gcode_state": "PAUSE", "now": "0"}, "사용 중"),
+                                    (1, {"ams_status": 0x0102}, "넣거나 빼는"), (1, {"print_error": 5}, "오류")):
+            with self.subTest(words), self.assertRaisesRegex((ValueError, RuntimeError), words):
+                self.command(slot, **status)
+        status = self.status()
+        status["ams"]["ams"][0]["tray"][0]["tray_type"] = "TPU"
+        with self.assertRaisesRegex(ValueError, "TPU"):
+            printer.filament_command(status, 1)
+        with self.assertRaisesRegex(RuntimeError, "넣거나 빼는"):  # 넣는 중에는 출력도 시작하지 않는다
+            printer.print_command(MACHINES["A2L"], PACKAGE, "x", [1], self.status(ams_status=0x0102))
+
+    def change(self, slot, answer, **status):
+        link = printer.Printer.__new__(printer.Printer)
+        link.status, link.replies, link.error, link.changed, sent = self.status(**status), [], None, threading.Condition(), []
+
+        def send(payload, qos=0):
+            sent.append(payload["print"]["command"])
+            answer(link)
+            return mock.Mock()
+        link.send, link.refresh = send, lambda: None
+        link.wait = lambda condition, timeout: bool(condition())
+        with mock.patch.object(printer, "connect") as connect:
+            connect.return_value.__enter__.return_value = link
+            connect.return_value.__exit__.return_value = False
+            printer.change_filament(None, slot)
+        return sent
+
+    def test_start_is_confirmed(self):
+        self.assertEqual(self.change(3, lambda link: link.status.update(ams_status=0x0102)), ["ams_change_filament"])
+        self.change(None, lambda link: link.status.update(ams_status=0x0102), now="2", sensor=1)
+        for answer in (lambda link: None, lambda link: link.replies.append({"result": "fail"}), lambda link: link.status.update(print_error=7)):
+            with self.assertRaisesRegex(RuntimeError, "확인되지"):
+                self.change(3, answer)
+
+    def test_alerts(self):
+        self.assertEqual(printer.alerts({"hms": [{"attr": 50343424, "code": 196609}]}), [{"hms_code": "0300-2E00-0003-0001", "level": "common"}])
+        self.assertEqual(printer.alerts({}), [])
+
+
 class SkipTest(unittest.TestCase):
     def link(self, **status):
         link = printer.Printer.__new__(printer.Printer)

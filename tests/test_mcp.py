@@ -106,6 +106,30 @@ class McpTest(unittest.TestCase):
         self.assertFalse(self.call("start_print", model_id=info["model_id"], bed_is_clear=True).is_error)
         self.fakes["start_print"].assert_called_once()
 
+    def test_ams_check_and_filament(self):
+        status = copy.deepcopy(READY)
+        status |= {"ams_status": 0, "hw_switch_state": 1, "hms": [{"attr": 50343424, "code": 196609}]}
+        status["ams"]["tray_now"] = "0"
+        status["ams"]["ams"][0] |= {"humidity": "2", "humidity_raw": "55"}
+        for tray, left in zip(status["ams"]["ams"][0]["tray"], (10, 80, -1)):
+            tray["remain"] = left
+        self.fakes["read_status"].return_value = status
+        found = json.loads(self.call("printer_status").content[0].text)["A2L"]
+        self.assertEqual(found["ams"], {"connected": True, "humidity_percent": 55, "too_humid": True, "low_slots": [1],
+                                        "filament_in_nozzle": "slot 1", "changing_filament_now": False})
+        self.assertEqual(found["printer_alerts"][0]["level"], "common")
+        with mock.patch.object(mcp_server.printer, "change_filament") as change:
+            self.assertTrue(self.call("load_filament", printer_name="A2L", ams_slot=3, user_confirmed=False).is_error)
+            self.assertTrue(self.call("load_filament", printer_name="A2L", ams_slot=5, user_confirmed=True).is_error)
+            self.assertTrue(self.call("unload_filament", printer_name="A2L", user_confirmed=False).is_error)
+            change.assert_not_called()
+            self.assertEqual(self.info(self.call("load_filament", printer_name="A2L", ams_slot=3, user_confirmed=True))["slot"], 3)
+            self.assertEqual(change.call_args.args, (MACHINES["A2L"], 3))
+            done = self.info(self.call("unload_filament", printer_name="A2L", user_confirmed=True))
+            self.assertEqual((done["started"], done["slot"], "by_hand" in done, change.call_args.args[1]), ("unload", 1, False, None))
+            status["ams"]["tray_now"] = "254"
+            self.assertIn("by_hand", self.info(self.call("unload_filament", printer_name="A2L", user_confirmed=True)))
+
     def lanes(self, code):
         """색 교체 탑과 물체가 실제로 압출된 X 좌표들."""
         feature, tower, model, x = "", [], [], 0.0

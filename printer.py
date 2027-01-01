@@ -56,7 +56,7 @@ class Printer:
         report = json.loads(message.payload).get("print", {})
         with self.changed:
             self.heard = time.monotonic()
-            if report.get("command") in ("project_file", "skip_objects"):
+            if report.get("command") in ("project_file", "skip_objects", "ams_change_filament"):
                 self.replies.append(report)
             else:
                 self.merge(report)
@@ -181,12 +181,94 @@ def external_spool(status):
 CANCELLED = 0x0300400C  # 사용자가 이전 출력을 취소한 기록. 다음 출력을 막지 않는다.
 
 
-def print_command(machine, package, name, slots, status):
-    """검사를 통과한 경우에만 출력 명령을 만든다. slots 는 필라멘트 번호 순서의 AMS 슬롯(1~4), 외부 스풀이면 [EXTERNAL]."""
+def check_idle(status):
+    """새 일을 시킬 수 있는 상태가 아니면 거부한다."""
     if status["gcode_state"] not in ("IDLE", "FINISH", "FAILED"):
         raise RuntimeError(f"프린터가 사용 중입니다 ({status['gcode_state']})")
+    if ams_busy(status):
+        raise RuntimeError("프린터가 사용 중입니다 (필라멘트를 넣거나 빼는 중). 끝난 뒤에 다시 하세요.")
     if status.get("print_error") not in (None, 0, CANCELLED):
         raise RuntimeError(f"프린터에 오류가 있습니다 ({status['print_error']:08X})")
+
+
+def ams_busy(status):
+    """ams_status 의 윗자리: 0 대기, 1 필라멘트 교체, 2 스풀 읽기, 3 출력 중 공급. 출력 중이 아닐 때 1 이면 넣거나 빼는 중이다."""
+    return (status.get("ams_status") or 0) >> 8 == 1
+
+
+def loaded_slot(status):
+    """노즐 쪽에 들어 있는 필라멘트: AMS 슬롯(1~4), EXTERNAL, 비었으면 None.
+    A2L 은 외부 스풀을 쓰는 동안에도 AMS 슬롯 번호를 보낼 수 있다."""
+    now = str(status["ams"].get("tray_now", "255"))
+    if now in ("0", "1", "2", "3"):
+        return int(now) + 1
+    return EXTERNAL if now == "254" or status.get("hw_switch_state") == 1 else None
+
+
+def middle_temp(tray):
+    """스풀에 적힌 노즐 온도의 가운데 값. 모르면 None."""
+    low, high = int((tray or {}).get("nozzle_temp_min") or 0), int((tray or {}).get("nozzle_temp_max") or 0)
+    return (low + high) // 2 if low > 0 and high > 0 else None
+
+
+def filament_command(status, slot):
+    """AMS 슬롯(1~4)을 노즐까지 넣는 명령. slot 이 None 이면 빼는 명령. Bambu Studio 의 Load, Unload 단추와 같은 형식이다."""
+    check_idle(status)
+    unit = next((u for u in status["ams"].get("ams", []) if u["id"] == "0"), None)
+    trays = {int(t["id"]) + 1: t for t in unit["tray"]} if unit else {}
+    now = loaded_slot(status)
+    if slot is None:
+        if now is None:
+            raise ValueError("노즐에 들어 있는 필라멘트가 없습니다. 뺄 것이 없습니다.")
+        spool = trays.get(now) if now else (status.get("vir_slot") or [status.get("vt_tray")])[0]
+        temp = middle_temp(spool) or 210
+        target = {"ams_id": 0 if now else 255, "slot_id": 255, "target": 255, "curr_temp": temp, "tar_temp": temp}
+    else:
+        tray = trays.get(slot)
+        if not tray or not tray.get("tray_type") or not int(status["ams"].get("tray_exist_bits") or "f", 16) >> (slot - 1) & 1:
+            raise ValueError(f"AMS {slot}번 슬롯이 비어 있거나 프린터가 스풀을 모릅니다. 프린터 화면의 AMS 메뉴를 확인하세요.")
+        if tray["tray_type"].startswith("TPU"):
+            raise ValueError("TPU 는 AMS 에서 걸리므로 넣지 않습니다. 외부 스풀로 쓰세요.")
+        if now == EXTERNAL:
+            raise ValueError("외부 스풀의 필라멘트가 노즐에 들어 있습니다. 먼저 빼고 AMS 튜브를 연결하세요.")
+        if now == slot:
+            raise ValueError(f"AMS {slot}번 필라멘트가 이미 노즐에 들어 있습니다.")
+        old, new = (middle_temp(trays.get(now)) or -1, middle_temp(tray) or -1) if now else (-1, -1)  # -1: 프린터가 스풀을 보고 정한다
+        target = {"ams_id": 0, "slot_id": slot - 1, "target": slot - 1, "curr_temp": old, "tar_temp": new}
+    return {"print": {"sequence_id": "20003", "command": "ams_change_filament", **target}}
+
+
+def change_filament(machine, slot):
+    """넣기(slot 1~4)나 빼기(None)를 시작시키고, 프린터가 시작했으면 끝나기를 기다리지 않고 돌아온다. 몇 분 걸린다."""
+    with connect(machine) as printer:
+        command = filament_command(printer.status, slot)
+        printer.replies = []
+
+        def started():
+            return ams_busy(printer.status) or loaded_slot(printer.status) == slot
+
+        def refused():
+            return printer.status.get("print_error") not in (None, 0, CANCELLED) \
+                or any(str(r.get("result", "")).lower() == "fail" for r in printer.replies)
+        printer.send(command, qos=1).wait_for_publish(10)
+        if not printer.wait(lambda: started() or refused(), 20):
+            printer.refresh()
+            printer.wait(lambda: started() or refused(), 15)
+        if refused() or not started():
+            log.warning("필라멘트 교체가 확인되지 않음: %s, 오류 %s", printer.replies, printer.status.get("print_error"))
+            raise RuntimeError("프린터가 필라멘트를 넣거나 빼기 시작했는지 확인되지 않았습니다. 다시 시키지 말고 프린터 화면을 먼저 확인하세요.")
+
+
+def alerts(status):
+    """프린터 화면에 떠 있는 알림(HMS)의 번호와 심각도."""
+    levels = {1: "fatal", 2: "serious", 3: "common", 4: "info"}
+    return [{"hms_code": f"{h['attr'] >> 16:04X}-{h['attr'] & 0xFFFF:04X}-{h['code'] >> 16:04X}-{h['code'] & 0xFFFF:04X}",
+             "level": levels.get(h["code"] >> 16, "unknown")} for h in status.get("hms") or []]
+
+
+def print_command(machine, package, name, slots, status):
+    """검사를 통과한 경우에만 출력 명령을 만든다. slots 는 필라멘트 번호 순서의 AMS 슬롯(1~4), 외부 스풀이면 [EXTERNAL]."""
+    check_idle(status)
     with zipfile.ZipFile(package) as z:
         settings = json.loads(z.read("Metadata/project_settings.config"))
         plate = ET.fromstring(z.read("Metadata/slice_info.config")).find("plate")

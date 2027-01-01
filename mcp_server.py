@@ -170,6 +170,8 @@ mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, aut
    외부 스풀이면 필라멘트를 노즐까지 넣어 두었는지도 묻는다. 방법은 help 에 있다.
    여러 개를 출력하다 일부만 실패했으면 전체를 중지하지 말고 cancel_objects 로 그 물체만 취소하자고 한다.
    한 프린터는 한 번에 베드 하나만 출력한다. 다음 베드는 앞 출력이 끝나고 출력물을 치웠다는 답을 들은 뒤에 다시 승인받아 시작한다.
+AMS 점검은 printer_status, 필라멘트 넣기와 빼기는 load_filament 와 unload_filament 로 한다. 넣기와 빼기는 새 기능이라 실제 프린터로
+확인하지 못했다. 처음 쓸 때 그렇게 알리고 곁에서 지켜보라고 한다. 시작이 확인되지 않으면 되풀이하지 말고 프린터 화면을 보라고 한다.
 설정하는 곳, 사용법, 할 수 있는 일, 연결 문제를 물으면 추측하지 말고 help 를 읽고 답한다.""")
 
 
@@ -414,6 +416,20 @@ def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes
     return info, preview
 
 
+LOW_PERCENT = 20
+
+
+def ams_health(status, unit):
+    """AMS 점검 결과. 습도 단계는 5 가 가장 건조하고 1 이 가장 습하다."""
+    active = job_info(status) if status["gcode_state"] in ("PREPARE", "RUNNING", "PAUSE") else None
+    now = printer.EXTERNAL if active and active.get("ams_slots") == [printer.EXTERNAL] else printer.loaded_slot(status)
+    level, percent = int(unit.get("humidity") or 0), int(unit.get("humidity_raw") or 0)
+    return {"connected": bool(unit["tray"]), "humidity_percent": percent or None, "too_humid": level <= 2 if level else None,
+            "low_slots": [int(t["id"]) + 1 for t in unit["tray"] if t.get("tray_type") and 0 <= t.get("remain", -1) <= LOW_PERCENT],
+            "filament_in_nozzle": "external_spool" if now == printer.EXTERNAL else f"slot {now}" if now else None,
+            "changing_filament_now": printer.ams_busy(status)}
+
+
 def summarize_status(status):
     unit = next((u for u in status["ams"].get("ams", []) if u["id"] == "0"), {"tray": []})
     kind, color = printer.external_spool(status)
@@ -422,6 +438,7 @@ def summarize_status(status):
             "minutes_left": status.get("mc_remaining_time"),
             "layer": f"{status.get('layer_num')}/{status.get('total_layer_num')}",
             "nozzle_c": status.get("nozzle_temper"), "bed_c": status.get("bed_temper"),
+            "printer_alerts": printer.alerts(status), "ams": ams_health(status, unit),
             "external_spool": {"material_set_on_printer": LABELS.get(kind, kind), "color": color},
             "ams_slots": [{"slot": int(t["id"]) + 1, "material": t.get("tray_type") or None,
                            "brand": t.get("tray_sub_brands"), "color": "투명" if t.get("tray_color", "").endswith("00") and len(t["tray_color"]) == 8
@@ -439,6 +456,19 @@ def all_status():
             result[machine.name] = {"unavailable": str(error) or type(error).__name__}
     if not result:
         raise ValueError("등록된 프린터가 없습니다. 프린터 PC 의 설정 화면에서 추가하라고 안내하세요. 방법은 help 에 있습니다.")
+    return result
+
+
+def move_filament(machine, slot, confirmed):
+    if not confirmed:
+        raise ValueError("노즐이 뜨거워지고 필라멘트가 조금 나옵니다. 사용자에게 어느 프린터의 무엇을 넣거나 뺄지 확인받으세요.")
+    with print_lock:
+        was = printer.loaded_slot(printer.read_status(machine))
+        printer.change_filament(machine, slot)
+    result = {"printer": machine.name, "started": "load" if slot else "unload", "slot": slot or was or "external_spool",
+              "next": "몇 분 걸린다. 사용자가 물으면 printer_status 의 ams 로 끝났는지 확인한다. 아직 끝났다고 말하지 않는다."}
+    if not slot and was == printer.EXTERNAL:
+        result["by_hand"] = "외부 스풀은 스스로 되감지 못한다. 프린터가 멈추면 사용자가 필라멘트를 손으로 당겨 빼야 한다."
     return result
 
 
@@ -609,8 +639,25 @@ async def help() -> str:
 @mcp.tool(title="Printer status", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def printer_status() -> dict:
     """등록된 모든 프린터의 이름, 기종, 현재 상태, 진행률, AMS 슬롯별 재질과 색을 읽는다.
-    external_spool 은 프린터 화면에서 정해 둔 값일 뿐이라, 비어 있거나 실제로 걸린 것과 다를 수 있다."""
+    external_spool 은 프린터 화면에서 정해 둔 값일 뿐이라, 비어 있거나 실제로 걸린 것과 다를 수 있다.
+    "AMS 점검해줘" 도 이 도구로 한다. ams 와 printer_alerts 를 보고 남은 양, 습도, 부족한 슬롯(low_slots), 노즐에 든 필라멘트, 알림을 쉬운 말로 알려준다.
+    too_humid 면 건조제를 바꾸라고 한다. percent_left 는 대략적인 값이고 정품 스풀만 나온다. 알림은 번호만 알 수 있으니 뜻을 짐작하지 말고 프린터 화면을 보라고 한다."""
     return await run(all_status)
+
+
+@mcp.tool(title="Load filament", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+async def load_filament(printer_name: PrinterName, ams_slot: Annotated[int, Field(ge=1, le=4)], user_confirmed: bool) -> dict:
+    """AMS 슬롯의 필라멘트를 노즐까지 넣는다(로드). 다른 AMS 필라멘트가 들어 있으면 빼고 넣는다. 출력 중에는 안 된다.
+    출력할 때는 프린터가 알아서 넣으므로 점검하거나 막힘을 확인할 때만 쓴다. 외부 스풀은 사람이 직접 넣어야 해서 안 된다.
+    노즐이 뜨거워지므로 사용자가 프린터와 슬롯을 확인한 경우에만 user_confirmed=true 로 한다."""
+    return await run(move_filament, await run(pick, printer_name), ams_slot, user_confirmed)
+
+
+@mcp.tool(title="Unload filament", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+async def unload_filament(printer_name: PrinterName, user_confirmed: bool) -> dict:
+    """노즐에 들어 있는 필라멘트를 뺀다(언로드). AMS 필라멘트는 AMS 로 되감긴다. 출력 중에는 안 된다. 외부 스풀로 바꾸기 전에 쓴다.
+    노즐이 뜨거워지므로 사용자가 프린터를 확인한 경우에만 user_confirmed=true 로 한다."""
+    return await run(move_filament, await run(pick, printer_name), None, user_confirmed)
 
 
 @mcp.tool(title="Camera photo", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
