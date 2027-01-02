@@ -36,11 +36,12 @@ from auth import SCOPE, Login
 from live import LiveCamera
 from machines import MACHINES, MODELS as MODEL_TABLE, pick
 import toolpath
-from slice import ROOT, TOWER_ZONE, process_changes, slice_model, slice_objects
+from slice import ROOT, TOWER_ZONE, add_pauses, layer_tops, process_changes, slice_model, slice_objects
 
 MODELS = ROOT / "models_ai"
 PUBLIC_HOST = config.load()["public_host"] or "localhost"
 PORT = 8766
+PauseLayers = Annotated[list[Annotated[int, Field(ge=2)]], Field(max_length=10)]
 PrinterName = Annotated[str, Field(description="printer_status 에 나온 프린터 이름")]
 work_lock = threading.Lock()   # 슬라이서는 한 번에 하나
 print_lock = threading.Lock()
@@ -290,7 +291,7 @@ def new_folder():
     return folder
 
 
-def build(machine, name, parts, supports=False, source="ams", material=None, **quality):
+def build(machine, name, parts, supports=False, source="ams", material=None, pauses=(), **quality):
     changes = process_changes(supports=supports, **quality)
     slots = pick_slots(source, [part.ams_slot for part in parts])
     if not 1 <= len(parts) <= 4 or len(set(slots)) != len(slots):
@@ -298,7 +299,7 @@ def build(machine, name, parts, supports=False, source="ams", material=None, **q
     (kind, colors, notes), folder = slot_filaments(machine, slots, material), new_folder()
     with work_lock:
         meshes, warnings = zip(*(render_part(folder, i, p.openscad_code) for i, p in enumerate(parts, 1)))
-        return slice_meshes(machine, name, folder, meshes, slots, kind, colors, changes, sum(warnings, notes))
+        return slice_meshes(machine, name, folder, meshes, slots, kind, colors, changes, sum(warnings, notes), pauses=pauses)
 
 
 def build_file(machine, name, file_id, slot, scale, rotate, supports=False, source="ams", material=None, **quality):
@@ -334,7 +335,7 @@ def item_slots(machine, item, info, loaded, external):
     return old
 
 
-def build_bed(machine, name, items, supports=None, layer_height=None, infill_percent=None, walls=None, source=None, material=None):
+def build_bed(machine, name, items, supports=None, layer_height=None, infill_percent=None, walls=None, source=None, material=None, pauses=None):
     """이미 만든 모델의 물체들을 골라 새 베드 하나로 슬라이싱한다. 원본은 그대로 둔다."""
     loaded, pieces, names = spools(printer.read_status(machine)), [], []
     infos = [json.loads((model_folder(item.source_model_id) / "info.json").read_text(encoding="utf-8")) for item in items]
@@ -363,12 +364,19 @@ def build_bed(machine, name, items, supports=None, layer_height=None, infill_per
     heights, infills, wall_counts, supported = zip(*old)
     changes = process_changes(min(heights) if layer_height is None else layer_height, max(infills) if infill_percent is None else infill_percent,
                               max(wall_counts) if walls is None else walls, any(supported) if supports is None else supports)
+    planned = [(i, [p["before_layer"] for p in i.get("pauses", [])]) for i in infos]
+    if pauses is None:  # 층 높이가 그대로면 멈출 층도 그대로다
+        pauses = sorted({layer for i, layers in planned for layer in layers if str(i.get("layer_height")) == changes["layer_height"]})
+        if any(not set(layers) <= set(pauses) for _, layers in planned):
+            warnings.append("층 높이가 바뀌어 원본의 층 지정 멈춤을 옮기지 않았습니다. 멈출 층을 다시 계산해 pause_before_layers 를 넣으세요.")
+        elif pauses:
+            warnings.append(f"원본의 층 지정 멈춤을 그대로 따릅니다: {pauses}. 베드 전체가 함께 멈춥니다.")
     placed = arrange.pack(pieces, usable_bed(machine, len(slots)))
     if placed is None:
         raise ValueError(f"물체 {len(pieces)}개가 {machine.name} 의 한 베드에 다 들어가지 않습니다. 일부를 다른 베드로 나누세요.")
     meshes = [trimesh.util.concatenate([p[slot] for p in placed if slot in p]) for slot in slots]
     with work_lock:
-        return slice_meshes(machine, name, new_folder(), meshes, slots, kind, colors, changes, warnings,
+        return slice_meshes(machine, name, new_folder(), meshes, slots, kind, colors, changes, warnings, pauses=pauses,
                             names=[(n, arrange.bounds_of(p)) for n, p in zip(names, placed)],
                             made_from=[{"from": i.source_model_id, "objects": i.objects or "all", "copies": i.copies} for i in items])
 
@@ -385,7 +393,7 @@ def usable_bed(machine, color_count):
     return machine.bed if color_count == 1 else (machine.bed[0] - TOWER_ZONE, *machine.bed[1:])
 
 
-def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes, warnings, names=(), **extra):
+def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes, warnings, names=(), pauses=(), **extra):
     whole = trimesh.util.concatenate(meshes)
     size = [round(float(v), 1) for v in whole.extents]
     bed = usable_bed(machine, len(meshes))
@@ -406,16 +414,18 @@ def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes
         warnings = [*warnings, f"물체를 하나씩 구분하지 못해 한 덩어리로 준비했습니다. 출력 중에 하나만 취소할 수 없습니다. ({error})"]
     if offset is None:
         slice_model(folder / "model.stl", machine, folder, changes, colors, material)
+    pauses = add_pauses(folder / "model.gcode.3mf", sorted(set(pauses))) if pauses else []
     with zipfile.ZipFile(folder / "model.gcode.3mf") as z:
         plate = ET.fromstring(z.read("Metadata/slice_info.config")).find("plate")
         skip_ids = {o.get("name"): int(o.get("identify_id")) for o in plate.findall("object")}
         preview = z.read("Metadata/plate_1.png")
-        swaps = len(re.findall(r"^\s*T[0-3]\s*$", z.read("Metadata/plate_1.gcode").decode("utf-8", "replace"), re.M))
+        gcode = z.read("Metadata/plate_1.gcode")
+        swaps, total_layers = len(re.findall(rb"^\s*T[0-3]\s*$", gcode, re.M)), len(layer_tops(gcode))
     values = {m.get("key"): m.get("value") for m in plate.findall("metadata")}
     info = {"model_id": folder.name, "printer": machine.name, "name": name, "size_mm": size,
             "minutes": round(float(values["prediction"]) / 60), "grams": float(values["weight"]),
             "ams_slots": slots, "colors": colors, "color_changes": max(swaps - 1, 0), "supports": "enable_support" in changes,
-            "layer_height": changes["layer_height"], "infill": changes["sparse_infill_density"], "walls": changes["wall_loops"],
+            "layer_height": changes["layer_height"], "total_layers": total_layers, "pauses": pauses, "infill": changes["sparse_infill_density"], "walls": changes["wall_loops"],
             "material": LABELS.get(material, material), "filament_source": "external" if slots == [printer.EXTERNAL] else "ams", "separate_pieces_per_part": [int(m.body_count) for m in meshes],
             "watertight": all(m.is_watertight for m in meshes), "warnings": warnings[:10], **extra}
     separate = offset is not None and len(objects) > 1 and values.get("label_object_enabled") == "true" \
@@ -444,7 +454,7 @@ def summarize_status(status):
     unit = next((u for u in status["ams"].get("ams", []) if u["id"] == "0"), {"tray": []})
     kind, color = printer.external_spool(status)
     return {"state": status["gcode_state"], "error": status.get("print_error") or None,
-            "job": status.get("subtask_name"), "percent": status.get("mc_percent"),
+            "paused_by": printer.pause_reason(status), "job": status.get("subtask_name"), "percent": status.get("mc_percent"),
             "minutes_left": status.get("mc_remaining_time"),
             "layer": f"{status.get('layer_num')}/{status.get('total_layer_num')}",
             "nozzle_c": status.get("nozzle_temper"), "bed_c": status.get("bed_temper"),
@@ -579,7 +589,7 @@ async def create_model(printer_name: PrinterName, name: str, parts: list[Part], 
                        layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
                        infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
                        walls: Annotated[int, Field(ge=1, le=10)] = 2,
-                       filament_source: Source = "ams", material: Material = None) -> list:
+                       filament_source: Source = "ams", material: Material = None, pause_before_layers: PauseLayers = []) -> list:
     """OpenSCAD 로 3D 모델을 만들고 그 프린터(0.4mm 노즐)와 고른 슬롯이나 외부 스풀의 재질(PLA, PETG, TPU 95A)에 맞춰 슬라이싱한다. 출력은 하지 않는다.
     parts 는 색마다 하나씩이다. 한 색이면 1개, 최대 4색이며 각 부품에 AMS 슬롯을 지정한다.
     모든 부품은 같은 좌표계를 쓰고 조립된 위치 그대로 만든다. 색이 맞닿는 곳은 difference() 로 파내어 겹치지 않게 한다.
@@ -589,6 +599,10 @@ async def create_model(printer_name: PrinterName, name: str, parts: list[Part], 
     TPU 95A 는 고무처럼 휜다. 말랑하게 하려면 벽과 인필을 줄이고(walls 2, 인필 10~15), 단단하게 하려면 늘린다. 가는 기둥과 서포트는 피한다.
     layer_height(mm): 0.2 기본, 곱게 0.12 나 0.08, 빠르게 0.28. infill_percent: 15 기본, 튼튼하게 30~50.
     walls: 벽 겹 수, 2 기본(한 겹 약 0.42mm). 힘을 받는 물건은 인필보다 walls 를 3~4 로 늘리는 것이 효과적이다.
+    pause_before_layers: 그 층이 시작되기 직전에 스스로 멈춘다. [26] 이면 25층까지 쌓고 멈춘다. 자석이나 너트를 넣고 덮을 때,
+    AMS 없이 색을 바꿀 때 쓴다. 1층은 안 된다. 자석은 구멍을 덮는 첫 층을 적는다. 층을 짐작하지 말고 먼저 만들어 total_layers 를 보고,
+    결과 pauses 의 height_mm(멈출 때까지 쌓인 높이)가 구멍 윗면의 높이와 같은지 확인한다. 다르면 고쳐서 다시 만든다.
+    넣은 물건이 쌓인 높이보다 튀어나오면 노즐이 부딪히므로 구멍을 물건보다 0.2mm 이상 깊게 한다. 멈추면 사람이 다시 시작해야 한다.
     사용자가 말하지 않으면 기본값을 쓰고, 바꾸면 시간과 무게가 어떻게 달라지는지 알려준다.
     단위는 mm, Z 가 위쪽이다. 바닥이 평평하고 서포트가 필요 없는 방향으로 눕혀 설계한다.
     벽은 1.2mm 이상, 끼워지는 부분은 0.2~0.4mm 여유를 둔다. 45도 넘게 뜬 부분이 불가피하면 supports=true.
@@ -597,7 +611,8 @@ async def create_model(printer_name: PrinterName, name: str, parts: list[Part], 
     사용자에게는 돌려 볼 수 있는 3D 화면이 자동으로 뜬다.
     결과의 미리보기가 의도와 맞는지 확인하고 틀리면 고쳐서 다시 만든다.
     그다음 사용자에게 크기, 시간, 무게, 재질, 색을 알려주고 출력할지 묻는다."""
-    info, preview = await run(partial(build, layer_height=layer_height, infill_percent=infill_percent, walls=walls, source=filament_source, material=material),
+    info, preview = await run(partial(build, layer_height=layer_height, infill_percent=infill_percent, walls=walls, source=filament_source, material=material,
+                                      pauses=pause_before_layers),
                               await run(pick, printer_name), name, parts, supports)
     return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
 
@@ -645,18 +660,19 @@ async def arrange_bed(printer_name: PrinterName, name: str, items: Annotated[lis
                       supports: bool | None = None, layer_height: Annotated[float, Field(ge=0.08, le=0.28)] | None = None,
                       infill_percent: Annotated[int, Field(ge=0, le=100)] | None = None,
                       walls: Annotated[int, Field(ge=1, le=10)] | None = None,
-                      filament_source: Source | None = None, material: Material = None) -> list:
+                      filament_source: Source | None = None, material: Material = None, pause_before_layers: PauseLayers | None = None) -> list:
     """이미 만든 모델의 물체들을 골라 새 베드(플레이트) 하나를 만들고 슬라이싱한다. 서로 겹치지 않게 자동으로 놓는다. 출력은 하지 않는다.
     items 에는 그 베드에 놓을 것을 전부 적는다. 원본은 바뀌지 않고, 결과는 새 model_id 다.
     - 물체를 새 베드로 빼기: 뺄 물체만으로 한 번, 남은 물체만으로 한 번, 두 번 부른다. 물체 번호는 결과나 show_model 의 objects 에 있다.
     - 베드에 추가: 그 베드의 model_id 와 추가할 모델을 함께 적는다. 빼기: 남길 물체 번호만 적는다. 개수: copies.
     - 다른 프린터로 옮기거나 색을 바꾸려면 ams_slots 를 적는다. 외부 스풀로 바꾸려면 filament_source="external" 과 material 을 넣는다. 비우면 원본을 따른다.
+    pause_before_layers 는 create_model 과 같고 베드 전체가 함께 멈춘다. 비우면 원본을 따르고, 빈 목록이면 멈춤을 없앤다.
     층 높이, 속 채움, 벽, 서포트는 비워 두면 원본을 따른다. 한 베드에는 한 재질, 최대 4색이다.
     색이 다른 물체는 베드를 나누면 색 교체로 버리는 필라멘트가 준다.
     위에서 볼 때 겹치거나 맞닿은 조각은 한 물체로 본다. 나눠지지 않으면 create_model 로 따로 만든다.
     결과를 확인하고 베드의 구성, 시간, 무게, warnings 를 알려준 다음 출력할지 묻는다."""
     info, preview = await run(build_bed, await run(pick, printer_name), name, items, supports, layer_height, infill_percent, walls,
-                              filament_source, material)
+                              filament_source, material, pause_before_layers)
     return [json.dumps(info, ensure_ascii=False), Image(data=preview, format="png")]
 
 
@@ -725,13 +741,34 @@ async def cancel_objects(printer_name: PrinterName, model_id: str, object_number
     """출력 중인 베드에서 실패한 물체만 취소하고 나머지는 계속 출력한다. 되돌릴 수 없다.
     순서: printer_status 의 job(ai_<model_id>)으로 모델을 찾고, show_model 로 번호가 붙은 3D 화면을 보여준다. 필요하면 camera_photo 로 살펴보고,
     사용자에게 몇 번을 취소할지 묻는다. 사진만 보고 번호를 단정하지 않는다. 사용자가 번호를 직접 확인한 경우에만 user_confirmed=true 로 부른다.
-    엉킨 필라멘트가 남아 있으면 다른 물체도 망칠 수 있으니, 프린터 화면에서 일시정지하고 치운 뒤 다시 시작하라고 알려준다."""
+    엉킨 필라멘트가 남아 있으면 다른 물체도 망칠 수 있으니, pause_print 로 멈추고 사용자가 치운 뒤 resume_print 로 이어서 하자고 알려준다."""
     return await run(cancel, await run(pick, printer_name), model_id, object_numbers, user_confirmed)
+
+
+def resume(machine, problem_fixed):
+    if not problem_fixed and printer.pause_reason(printer.read_status(machine)) == "problem":
+        raise ValueError("프린터가 문제를 발견해 스스로 멈췄습니다. 사용자에게 프린터 화면의 안내를 읽고 해결했는지 물어보세요.")
+    return {"state": printer.resume_print(machine), "note": "프린터가 다시 시작했다고 확인했다."}
+
+
+@mcp.tool(title="Pause printing", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+async def pause_print(printer_name: PrinterName) -> dict:
+    """진행 중인 출력을 잠시 멈춘다. resume_print 로 이어서 출력할 수 있다. 사용자가 멈추라고 하면 다시 묻지 않고 부른다.
+    오래 멈춰 두면 출력물이 식어 떨어지거나 멈춘 자리에 줄이 남을 수 있다. 노즐과 베드가 뜨거우니 손을 넣을 때 조심하라고 알린다."""
+    return {"state": await run(printer.pause_print, await run(pick, printer_name)), "note": "프린터가 멈췄다고 확인했다."}
+
+
+@mcp.tool(title="Resume printing", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+async def resume_print(printer_name: PrinterName, problem_fixed: bool = False) -> dict:
+    """멈춰 있는 출력을 이어서 한다. 프린터가 바로 움직이므로 사용자가 다시 시작하라고 했을 때만 부르고, 스스로 판단해 부르지 않는다.
+    멈춘 이유는 printer_status 의 paused_by 에 있다. planned_layer 는 층 지정 멈춤, user 는 사람이 멈춘 것이다.
+    problem 이면 사용자가 프린터 화면의 문제를 해결했다고 말한 경우에만 problem_fixed=true 로 한다."""
+    return await run(resume, await run(pick, printer_name), problem_fixed)
 
 
 @mcp.tool(title="Stop printing", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
 async def stop_print(printer_name: PrinterName) -> dict:
-    """진행 중인 출력을 취소한다. 이어서 출력할 수 없다. 사용자가 전체 중지를 요청했을 때만 호출한다.
+    """진행 중인 출력을 취소한다. 이어서 출력할 수 없다. 잠시 멈추는 것은 pause_print 다. 사용자가 전체 중지를 요청했을 때만 호출한다.
     일부 물체만 실패했으면 cancel_objects 를 쓴다."""
     return {"state": await run(printer.stop_print, await run(pick, printer_name))}
 

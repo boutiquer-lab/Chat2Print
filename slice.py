@@ -1,6 +1,8 @@
 """STL -> 프린터용 .gcode.3mf. Bambu Studio 의 명령줄 기능을 쓴다."""
+import hashlib
 import json
 import os
+import re
 import subprocess
 import zipfile
 from pathlib import Path
@@ -112,11 +114,37 @@ def fill_model_id(package, machine):
     """CLI 가 비워 두는 printer_model_id 를 프로필의 model_id 로 채운다."""
     model_id = json.loads((BBL / "machine" / f"{machine.model}.json").read_text(encoding="utf-8"))["model_id"]
     empty = 'key="printer_model_id" value=""'
+    with zipfile.ZipFile(package) as z:
+        data = z.read("Metadata/slice_info.config").decode("utf-8")
+    rewrite(package, {"Metadata/slice_info.config": data.replace(empty, empty[:-1] + model_id + '"').encode("utf-8")})
+
+
+def rewrite(package, changed):
+    """패키지 안의 파일 몇 개만 바꾼다."""
     temp = package.with_suffix(".tmp")
     with zipfile.ZipFile(package) as src, zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as dst:
         for item in src.infolist():
-            data = src.read(item)
-            if item.filename == "Metadata/slice_info.config":
-                data = data.decode("utf-8").replace(empty, empty[:-1] + model_id + '"').encode("utf-8")
-            dst.writestr(item, data)
+            dst.writestr(item, changed.get(item.filename) or src.read(item))
     temp.replace(package)
+
+
+def layer_tops(gcode):
+    """층마다 윗면의 높이(mm). 첫 값이 1층이다."""
+    return [float(z) for z in re.findall(rb"^; Z_HEIGHT: ([\d.]+)", gcode, re.M)]
+
+
+def add_pauses(package, layers):
+    """그 층이 시작되기 직전에 멈추게 한다. Bambu Studio 의 일시정지와 같은 명령(M400 U1)이다.
+    앞층을 마치고 필라멘트를 살짝 당긴 다음, 새 층의 첫 이동 전에 넣는다. 돌려주는 값은 [{층, 멈출 때의 높이}]."""
+    plate = "Metadata/plate_1.gcode"
+    with zipfile.ZipFile(package) as z:
+        gcode = z.read(plate)
+    tops = layer_tops(gcode)
+    for layer in layers:
+        if not 2 <= layer <= len(tops):
+            raise ValueError(f"{layer}층 앞에서는 멈출 수 없습니다. 이 모델은 {len(tops)}층이고 2~{len(tops)} 중에서 고를 수 있습니다.")
+        gcode, count = re.subn(rb"^M73 L%d\n(?:M991 [^\n]*\n)?" % layer, lambda m: m[0] + b"; PAUSE_PRINTING\nM400 U1\n", gcode, flags=re.M)
+        if count != 1:
+            raise RuntimeError(f"출력 파일에서 {layer}층이 시작되는 곳을 찾지 못해 멈춤을 넣지 못했습니다")
+    rewrite(package, {plate: gcode, plate + ".md5": hashlib.md5(gcode).hexdigest().upper().encode()})
+    return [{"before_layer": layer, "height_mm": tops[layer - 2]} for layer in layers]

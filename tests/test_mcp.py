@@ -1,6 +1,7 @@
 """실제 OpenSCAD/슬라이서와 HTTP 를 쓰되, 프린터에는 아무것도 보내지 않는다."""
 import base64
 import copy
+import hashlib
 import http.client
 import io
 import json
@@ -621,6 +622,69 @@ class McpTest(unittest.TestCase):
         self.assertEqual((seen["last_print"]["size_mm"], "묻지 말고" in seen["bed_check"]), ([20, 20, 8], True))
         self.assertFalse(start(tall).is_error)
         self.assertEqual(self.fakes["start_print"].call_count, 2)
+
+    def gcode(self, info):
+        with zipfile.ZipFile(mcp_server.MODELS / info["model_id"] / "model.gcode.3mf") as z:
+            data = z.read("Metadata/plate_1.gcode")
+            self.assertEqual(hashlib.md5(data).hexdigest().upper(), z.read("Metadata/plate_1.gcode.md5").decode())
+            self.assertIsNone(z.testzip())
+        return data.decode("utf-8")
+
+    def check_pauses(self, info, *layers):
+        """멈춤이 정한 층에만 하나씩, 그 층의 첫 압출 전에 있다."""
+        text = self.gcode(info)
+        body = text[text.index("; EXECUTABLE_BLOCK_START"):]
+        pieces = re.split(r"^; CHANGE_LAYER$", body, flags=re.M)
+        self.assertEqual(len(pieces) - 1, info["total_layers"])
+        self.assertEqual([n for n, piece in enumerate(pieces) if re.search(r"^M400 U1$", piece, re.M)], list(layers))
+        for layer in layers:
+            before = pieces[layer].split("M400 U1")[0]
+            self.assertEqual(pieces[layer].count("M400 U1"), 1)
+            self.assertNotRegex(before, r"(?m)^G[123] .*E\.?\d")  # 아직 새 층을 짜내지 않았다
+            self.assertIn(f"M73 L{layer}\n", before)
+
+    def test_pause_layers(self):
+        """자석 구멍: 5mm 까지 쌓고 멈춘 뒤 덮는다."""
+        hole = "difference(){cube([20,20,8]); translate([10,10,2]) cylinder(h=3,d=8.2);}"
+        for name in ("A2L", "P1S"):
+            info = self.info(self.make((1, hole), printer_name=name, pause_before_layers=[26, 11, 26]))
+            self.assertEqual((info["total_layers"], info["pauses"]), (40, [{"before_layer": 11, "height_mm": 2.0}, {"before_layer": 26, "height_mm": 5.0}]))
+            self.check_pauses(info, 11, 26)
+            self.assertEqual(json.loads(self.call("show_model", model_id=info["model_id"]).content[0].text)["model_id"], info["model_id"])
+        self.assertFalse(self.call("start_print", model_id=info["model_id"], bed_is_clear=True).is_error)
+        self.assertIn("40층", self.make((1, "cube([20,20,8]);"), pause_before_layers=[41]).content[0].text)
+        self.assertTrue(self.make((1, "cube([20,20,8]);"), pause_before_layers=[1]).is_error)
+        self.check_pauses(self.info(self.make((1, "cube([20,20,2]);"))))
+
+    def test_pause_on_bed(self):
+        """베드를 다시 구성해도 멈춤이 따라가고, 층 높이가 바뀌면 말없이 잃지 않는다."""
+        source = self.info(self.make((1, "cube([20,20,4]);"), pause_before_layers=[11]))
+        pair = (source["model_id"], None, 2)
+        kept = self.info(self.bed(pair))
+        self.check_pauses(kept, 11)
+        self.assertIn("[11]", kept["warnings"][0])
+        finer = self.info(self.bed(pair, layer_height=0.12))
+        self.check_pauses(finer)
+        self.assertIn("옮기지 않았습니다", finer["warnings"][0])
+        self.check_pauses(self.info(self.bed(pair, pause_before_layers=[])))
+        self.check_pauses(self.info(self.bed(pair, pause_before_layers=[6])), 6)
+
+    def test_pause_two_colors(self):
+        info = self.info(self.make((1, "cube([20,20,2]);"), (3, "translate([0,0,2]) cube([20,20,2]);"), pause_before_layers=[11]))
+        self.check_pauses(info, 11)
+
+    def test_pause_and_resume(self):
+        with mock.patch.object(printer, "pause_print", return_value="PAUSE") as pause, mock.patch.object(printer, "resume_print", return_value="RUNNING") as resume:
+            self.assertFalse(self.call("pause_print", printer_name="P1S").is_error)
+            self.assertEqual(pause.call_args.args[0].name, "P1S")
+            self.fakes["read_status"].return_value = {**READY, "gcode_state": "PAUSE", "print_error": 0x07FF8030}
+            self.assertEqual(json.loads(self.call("printer_status").content[0].text)["P1S"]["paused_by"], "problem")
+            self.assertIn("해결했는지", self.call("resume_print", printer_name="P1S").content[0].text)
+            resume.assert_not_called()
+            self.assertFalse(self.call("resume_print", printer_name="P1S", problem_fixed=True).is_error)
+            self.fakes["read_status"].return_value = {**READY, "gcode_state": "PAUSE", "print_error": 0x03008013}
+            self.assertFalse(self.call("resume_print", printer_name="P1S").is_error)
+            self.assertEqual(resume.call_count, 2)
 
     def test_live_view(self):
         async def go():

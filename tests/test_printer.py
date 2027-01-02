@@ -166,6 +166,40 @@ class SkipTest(unittest.TestCase):
                 self.skip(link, answer)
 
 
+class PauseTest(unittest.TestCase):
+    def go(self, action, state, answers):
+        link = printer.Printer.__new__(printer.Printer)
+        link.status, link.error, link.sent = {"gcode_state": state}, None, []
+
+        def send(payload, qos=0):
+            link.sent.append(payload.get("print", {}).get("command", "refresh"))
+            link.status["gcode_state"] = answers.pop(0) if answers else link.status["gcode_state"]
+            return mock.Mock()
+        link.send, link.wait = send, lambda condition, _: condition()
+        with mock.patch.object(printer, "connect") as connect:
+            connect.return_value.__enter__.return_value = link
+            connect.return_value.__exit__.return_value = False
+            try:
+                return action(MACHINES["P1S"]), link.sent
+            except RuntimeError as error:
+                return str(error), link.sent
+
+    def test_pause_and_resume(self):
+        self.assertEqual(self.go(printer.pause_print, "RUNNING", ["PAUSE"]), ("PAUSE", ["pause"]))
+        self.assertEqual(self.go(printer.resume_print, "PAUSE", ["RUNNING"]), ("RUNNING", ["resume"]))
+        self.assertEqual(self.go(printer.pause_print, "RUNNING", ["RUNNING", "PAUSE"]), ("PAUSE", ["pause", "refresh"]))
+        for action, state in ((printer.pause_print, "RUNNING"), (printer.resume_print, "PAUSE")):  # 프린터가 반응하지 않음
+            self.assertIn("확인되지 않았습니다", self.go(action, state, [])[0])
+        for action, state in ((printer.pause_print, "PAUSE"), (printer.pause_print, "IDLE"), (printer.resume_print, "RUNNING"), (printer.resume_print, "FINISH")):
+            message, sent = self.go(action, state, [])
+            self.assertEqual((state in message, sent), (True, []))
+
+    def test_reason(self):
+        for code, reason in ((0x03008013, "planned_layer"), (0x03008001, "user"), (0, "user"), (None, "user"), (0x07FF8030, "problem")):
+            self.assertEqual(printer.pause_reason({"gcode_state": "PAUSE", "print_error": code}), reason)
+        self.assertIsNone(printer.pause_reason({"gcode_state": "RUNNING"}))
+
+
 class PartialReportTest(unittest.TestCase):
     def test_spools_survive_partial_reports(self):
         """P1 시리즈가 출력 중에 ams 의 일부만 보내도 스풀 목록이 남는다."""

@@ -346,6 +346,43 @@ def skip_objects(machine, job, ids):
             raise RuntimeError("프린터가 물체 취소를 받아들였는지 확인되지 않았습니다. 카메라로 확인하고, 계속 출력되면 일시정지하거나 중지하세요.")
 
 
+PAUSED_BY_FILE, PAUSED_BY_USER = 0x03008013, 0x03008001
+
+
+def pause_reason(status):
+    """멈춰 있는 이유: planned_layer(파일에 넣은 멈춤), user(사람이 멈춤), problem(프린터가 문제를 발견). 멈춘 것이 아니면 None."""
+    if status["gcode_state"] != "PAUSE":
+        return None
+    return {PAUSED_BY_FILE: "planned_layer", PAUSED_BY_USER: "user", 0: "user"}.get(status.get("print_error") or 0, "problem")
+
+
+def switch(machine, command, before, after, refuse, unsure):
+    """출력 상태를 바꾸는 명령을 보내고, 프린터가 바뀐 상태를 알려야 성공으로 본다."""
+    with connect(machine) as printer:
+        if printer.status["gcode_state"] != before:
+            raise RuntimeError(f"{refuse} ({printer.status['gcode_state']})")
+
+        def done():
+            return printer.status["gcode_state"] == after
+        printer.send({"print": {"sequence_id": "20003", "command": command, "param": ""}}, qos=1).wait_for_publish(10)
+        if not printer.wait(done, 30):
+            printer.refresh()
+            printer.wait(done, 15)
+        if not done():
+            raise RuntimeError(unsure)
+        return after
+
+
+def pause_print(machine):
+    return switch(machine, "pause", "RUNNING", "PAUSE", "지금은 일시정지할 수 없습니다. 출력 중일 때만 됩니다",
+                  "일시정지가 확인되지 않았습니다. 카메라로 확인하고, 계속 움직이면 프린터 화면에서 직접 멈추세요.")
+
+
+def resume_print(machine):
+    return switch(machine, "resume", "PAUSE", "RUNNING", "멈춰 있는 출력이 없습니다",
+                  "다시 시작이 확인되지 않았습니다. 되풀이하지 말고 프린터 화면의 안내를 확인하세요.")
+
+
 def stop_print(machine):
     with connect(machine) as printer:
         if printer.status["gcode_state"] not in ("PREPARE", "RUNNING", "PAUSE", "SLICING"):
