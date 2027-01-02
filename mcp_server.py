@@ -36,11 +36,12 @@ from auth import SCOPE, Login
 from live import LiveCamera
 from machines import MACHINES, MODELS as MODEL_TABLE, pick
 import toolpath
-from slice import ROOT, TOWER_ZONE, add_pauses, layer_tops, process_changes, slice_model, slice_objects
+from slice import NEEDED_ONLY, ROOT, SUPPORTS, TOWER_ZONE, add_pauses, layer_tops, process_changes, slice_model, slice_objects, support_top
 
 MODELS = ROOT / "models_ai"
 PUBLIC_HOST = config.load()["public_host"] or "localhost"
 PORT = 8766
+Supports = Annotated[bool | None, Field(description="비우면 필요한 곳에만 자동으로 생긴다. true 는 기울어진 곳까지 넉넉히, false 는 쓰지 않는다")]
 PauseLayers = Annotated[list[Annotated[int, Field(ge=2)]], Field(max_length=10)]
 PrinterName = Annotated[str, Field(description="printer_status 에 나온 프린터 이름")]
 work_lock = threading.Lock()   # 슬라이서는 한 번에 하나
@@ -177,7 +178,7 @@ mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, aut
    비어 있으면 묻지 말고 start_print(bed_is_clear=true, bed_checked_by_photo=true) 로 시작하고 "베드가 빈 것을 보고 시작했어요" 라고 알린다.
    물체가 보이면 시작하지 말고 무엇이 어디에 있는지 말하고 치워 달라고 한다. 치웠다고 하면 사진으로 다시 본다.
    어둡거나 가려서 알기 어렵거나, 사진이 안 되거나, bed_check 에서 물어보라고 하면 그때만 사용자에게 묻는다.
-   사용자가 이미 베드가 비었다고 말했으면 사진 없이 시작해도 된다.
+   사용자가 이미 베드가 비었다고 말했으면 사진 없이 시작해도 된다. 이때 저장된 빈 베드 사진이 없으면 묻지 말고 save_empty_bed 로 저장해 둔다.
    외부 스풀이면 필라멘트를 노즐까지 넣어 두었는지도 묻는다. 방법은 help 에 있다.
    여러 개를 출력하다 일부만 실패했으면 전체를 중지하지 말고 cancel_objects 로 그 물체만 취소하자고 한다.
    한 프린터는 한 번에 베드 하나만 출력한다. 다음 베드는 앞 출력이 끝난 뒤 다시 승인받고, 베드가 빈 것을 확인하고 시작한다.
@@ -291,20 +292,20 @@ def new_folder():
     return folder
 
 
-def build(machine, name, parts, supports=False, source="ams", material=None, pauses=(), **quality):
-    changes = process_changes(supports=supports, **quality)
+def build(machine, name, parts, supports=None, source="ams", material=None, pauses=(), **quality):
+    changes = process_changes(**quality)
     slots = pick_slots(source, [part.ams_slot for part in parts])
     if not 1 <= len(parts) <= 4 or len(set(slots)) != len(slots):
         raise ValueError("부품은 1~4개이고 슬롯이 서로 달라야 합니다. 같은 색은 한 부품으로 합치세요.")
     (kind, colors, notes), folder = slot_filaments(machine, slots, material), new_folder()
     with work_lock:
         meshes, warnings = zip(*(render_part(folder, i, p.openscad_code) for i, p in enumerate(parts, 1)))
-        return slice_meshes(machine, name, folder, meshes, slots, kind, colors, changes, sum(warnings, notes), pauses=pauses)
+        return slice_meshes(machine, name, folder, meshes, slots, kind, colors, changes, sum(warnings, notes), supports, pauses=pauses)
 
 
-def build_file(machine, name, file_id, slot, scale, rotate, supports=False, source="ams", material=None, **quality):
+def build_file(machine, name, file_id, slot, scale, rotate, supports=None, source="ams", material=None, **quality):
     """받은 파일의 모양을 바꾸지 않고 한 색으로 슬라이싱한다."""
-    changes, slots = process_changes(supports=supports, **quality), pick_slots(source, [slot])
+    changes, slots = process_changes(**quality), pick_slots(source, [slot])
     kind, colors, warnings = slot_filaments(machine, slots, material)
     mesh, source = inbox.get(file_id)
     mesh = importer.place(mesh, scale, rotate)
@@ -313,7 +314,7 @@ def build_file(machine, name, file_id, slot, scale, rotate, supports=False, sour
     if not mesh.is_watertight:
         warnings.append("모델에 뚫린 곳이 있습니다. 슬라이싱은 되었지만 3D 화면에서 빠진 벽이 없는지 확인하세요.")
     with work_lock:
-        return slice_meshes(machine, name, new_folder(), [mesh], slots, kind, colors, changes, warnings,
+        return slice_meshes(machine, name, new_folder(), [mesh], slots, kind, colors, changes, warnings, supports,
                             source_file=source["file_name"], scale=scale, rotate=list(rotate))
 
 
@@ -358,12 +359,14 @@ def build_bed(machine, name, items, supports=None, layer_height=None, infill_per
             raise ValueError("한 베드에 놓기에는 물체가 너무 많거나 세밀합니다. 베드를 나누세요.")
     slots = sorted({slot for piece in pieces for slot in piece})
     kind, colors, warnings = slot_filaments(machine, slots, material)
-    old = [(float(i.get("layer_height", 0.2)), int(str(i.get("infill", 15)).rstrip("%")), int(i.get("walls", 2)), bool(i.get("supports"))) for i in infos]
-    if len(set(old)) > 1 and None in (supports, layer_height, infill_percent, walls):
+    old = [(float(i.get("layer_height", 0.2)), int(str(i.get("infill", 15)).rstrip("%")), int(i.get("walls", 2)), i.get("support_mode", "on" if i.get("supports") else "auto")) for i in infos]
+    if len(set(old)) > 1 and (None in (layer_height, infill_percent, walls) or supports is None and len({o[3] for o in old}) > 1):
         warnings.append("원본들의 출력 설정이 달라, 따로 정하지 않은 값은 가장 곱고 튼튼한 쪽으로 맞췄습니다. 시간이 늘 수 있습니다.")
     heights, infills, wall_counts, supported = zip(*old)
     changes = process_changes(min(heights) if layer_height is None else layer_height, max(infills) if infill_percent is None else infill_percent,
-                              max(wall_counts) if walls is None else walls, any(supported) if supports is None else supports)
+                              max(wall_counts) if walls is None else walls)
+    if supports is None:
+        supports = True if "on" in supported else False if set(supported) == {"off"} else None
     planned = [(i, [p["before_layer"] for p in i.get("pauses", [])]) for i in infos]
     if pauses is None:  # 층 높이가 그대로면 멈출 층도 그대로다
         pauses = sorted({layer for i, layers in planned for layer in layers if str(i.get("layer_height")) == changes["layer_height"]})
@@ -376,7 +379,7 @@ def build_bed(machine, name, items, supports=None, layer_height=None, infill_per
         raise ValueError(f"물체 {len(pieces)}개가 {machine.name} 의 한 베드에 다 들어가지 않습니다. 일부를 다른 베드로 나누세요.")
     meshes = [trimesh.util.concatenate([p[slot] for p in placed if slot in p]) for slot in slots]
     with work_lock:
-        return slice_meshes(machine, name, new_folder(), meshes, slots, kind, colors, changes, warnings, pauses=pauses,
+        return slice_meshes(machine, name, new_folder(), meshes, slots, kind, colors, changes, warnings, supports, pauses=pauses,
                             names=[(n, arrange.bounds_of(p)) for n, p in zip(names, placed)],
                             made_from=[{"from": i.source_model_id, "objects": i.objects or "all", "copies": i.copies} for i in items])
 
@@ -393,7 +396,7 @@ def usable_bed(machine, color_count):
     return machine.bed if color_count == 1 else (machine.bed[0] - TOWER_ZONE, *machine.bed[1:])
 
 
-def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes, warnings, names=(), pauses=(), **extra):
+def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes, warnings, supports=None, names=(), pauses=(), **extra):
     whole = trimesh.util.concatenate(meshes)
     size = [round(float(v), 1) for v in whole.extents]
     bed = usable_bed(machine, len(meshes))
@@ -403,17 +406,35 @@ def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes
     for mesh, file in zip(meshes, files):  # 나중에 다른 베드로 옮길 때도 쓴다. 물체 번호가 늘 같도록 저장한 파일에서 센다.
         mesh.export(file)
     saved = [trimesh.load(file) for file in files]
-    objects, offset = arrange.find_objects(saved), None
-    try:
-        if len(meshes) > 1 or 1 < len(objects) <= MAX_LISTED:
-            groups = arrange.split(saved, objects) if len(objects) <= MAX_LISTED else [list(enumerate(saved, 1))]
-            offset = slice_objects(groups, machine, folder, colors, changes, material)
-    except RuntimeError as error:
-        if len(meshes) > 1:
-            raise
-        warnings = [*warnings, f"물체를 하나씩 구분하지 못해 한 덩어리로 준비했습니다. 출력 중에 하나만 취소할 수 없습니다. ({error})"]
-    if offset is None:
-        slice_model(folder / "model.stl", machine, folder, changes, colors, material)
+    objects = arrange.find_objects(saved)
+
+    def cut(changes):
+        """슬라이싱하고 (물체들의 이동, 경고, 서포트가 생긴 높이)를 돌려준다."""
+        notes, offset = [], None
+        try:
+            if len(meshes) > 1 or 1 < len(objects) <= MAX_LISTED:
+                groups = arrange.split(saved, objects) if len(objects) <= MAX_LISTED else [list(enumerate(saved, 1))]
+                offset = slice_objects(groups, machine, folder, colors, changes, material)
+        except RuntimeError as error:
+            if len(meshes) > 1:
+                raise
+            notes = [f"물체를 하나씩 구분하지 못해 한 덩어리로 준비했습니다. 출력 중에 하나만 취소할 수 없습니다. ({error})"]
+        if offset is None:
+            slice_model(folder / "model.stl", machine, folder, changes, colors, material)
+        with zipfile.ZipFile(folder / "model.gcode.3mf") as z:
+            return offset, notes, support_top(z.read("Metadata/plate_1.gcode"))
+    # 슬라이서가 서포트를 만드는지 보고 필요한지 안다. 만들지 않았으면 서포트를 끈 것과 같은 결과다.
+    offset, notes, top = cut({**changes, **(SUPPORTS if supports else NEEDED_ONLY)})
+    if supports is False and top is not None:
+        try:
+            offset, notes, _ = cut(changes)
+        except RuntimeError as error:
+            raise ValueError(f"약 {top}mm 높이 아래에 공중에 뜬 부분이 있어 서포트 없이는 출력할 수 없습니다. supports 를 비우거나 모양을 고치세요. ({error})") from error
+        notes.append(f"약 {top}mm 높이 아래에 공중에 뜬 부분이 있는데 서포트를 껐습니다. 처지거나 실패할 수 있습니다.")
+        top = None
+    elif supports is None and top is not None:
+        extra["support_note"] = f"공중에 뜬 부분이 있어 서포트를 자동으로 켰다(약 {top}mm 높이까지). 출력한 뒤 떼어내야 한다."
+    warnings = [*warnings, *notes]
     pauses = add_pauses(folder / "model.gcode.3mf", sorted(set(pauses))) if pauses else []
     with zipfile.ZipFile(folder / "model.gcode.3mf") as z:
         plate = ET.fromstring(z.read("Metadata/slice_info.config")).find("plate")
@@ -424,7 +445,7 @@ def slice_meshes(machine, name, folder, meshes, slots, material, colors, changes
     values = {m.get("key"): m.get("value") for m in plate.findall("metadata")}
     info = {"model_id": folder.name, "printer": machine.name, "name": name, "size_mm": size,
             "minutes": round(float(values["prediction"]) / 60), "grams": float(values["weight"]),
-            "ams_slots": slots, "colors": colors, "color_changes": max(swaps - 1, 0), "supports": "enable_support" in changes,
+            "ams_slots": slots, "colors": colors, "color_changes": max(swaps - 1, 0), "supports": bool(supports) or top is not None, "support_mode": {None: "auto", True: "on", False: "off"}[supports],
             "layer_height": changes["layer_height"], "total_layers": total_layers, "pauses": pauses, "infill": changes["sparse_infill_density"], "walls": changes["wall_loops"],
             "material": LABELS.get(material, material), "filament_source": "external" if slots == [printer.EXTERNAL] else "ams", "separate_pieces_per_part": [int(m.body_count) for m in meshes],
             "watertight": all(m.is_watertight for m in meshes), "warnings": warnings[:10], **extra}
@@ -492,18 +513,43 @@ def move_filament(machine, slot, confirmed):
     return result
 
 
+def empty_bed_file(machine):
+    return config.DATA / f"empty-bed-{machine.serial}.jpg"
+
+
+def printing(status):
+    return status.get("gcode_state") in ("RUNNING", "PAUSE", "PREPARE", "SLICING")
+
+
 def take_photo(name):
+    """(지금 사진, 상태, 비교할 빈 베드 사진). 출력 중이거나 저장해 둔 것이 없으면 빈 베드 사진은 None."""
     photo, status = cameras[name].snapshot()
-    machine = pick(name)
+    machine, empty = pick(name), None
     bed_photos.pop(machine.name, None)
     summary = summarize_status(status)
-    if status.get("gcode_state") not in ("RUNNING", "PAUSE", "PREPARE", "SLICING"):
+    if not printing(status):
+        file = empty_bed_file(machine)
+        empty = file.read_bytes() if file.exists() else None
+        summary["empty_bed_photo"] = ("두 번째 사진은 전에 저장한 빈 베드다. 첫 사진(지금)과 비교해 새로 생긴 것을 찾는다. 밝기, 그림자, 노즐과 베드의 위치 차이는 물체가 아니다."
+                                      if empty else "비교할 빈 베드 사진이 없다. 사용자가 베드가 비었다고 직접 말하면 save_empty_bed 로 저장한다.")
         bed_photos[machine.name] = time.monotonic()
         problem = photo_problem(machine, status)
         summary["bed_check"] = problem or "베드 전체를 살펴본다. 비어 보이면 묻지 말고 bed_checked_by_photo=true 로 출력해도 된다."
         if last := job_info(status):
             summary["last_print"] = {key: last.get(key) for key in ("name", "size_mm", "colors")}
-    return photo, summary
+    return photo, summary, empty
+
+
+def save_bed(name, confirmed):
+    if not confirmed:
+        raise ValueError("사용자가 베드가 비었다고 직접 말한 경우에만 저장합니다. 물체가 있는 사진을 저장하면 다음부터 잘못 판단합니다.")
+    machine = pick(name)
+    photo, status = cameras[name].snapshot()
+    if printing(status):
+        raise ValueError("출력 중에는 저장할 수 없습니다. 끝나고 출력물을 치운 뒤에 하세요.")
+    config.DATA.mkdir(exist_ok=True)
+    empty_bed_file(machine).write_bytes(photo)
+    return photo
 
 
 def photo_problem(machine, status):
@@ -585,7 +631,7 @@ async def run(function, *args):
 
 
 @mcp.tool(title="Create a 3D model", meta={"ui": {"resourceUri": MODEL_URI}}, annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
-async def create_model(printer_name: PrinterName, name: str, parts: list[Part], supports: bool = False,
+async def create_model(printer_name: PrinterName, name: str, parts: list[Part], supports: Supports = None,
                        layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
                        infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
                        walls: Annotated[int, Field(ge=1, le=10)] = 2,
@@ -605,7 +651,8 @@ async def create_model(printer_name: PrinterName, name: str, parts: list[Part], 
     넣은 물건이 쌓인 높이보다 튀어나오면 노즐이 부딪히므로 구멍을 물건보다 0.2mm 이상 깊게 한다. 멈추면 사람이 다시 시작해야 한다.
     사용자가 말하지 않으면 기본값을 쓰고, 바꾸면 시간과 무게가 어떻게 달라지는지 알려준다.
     단위는 mm, Z 가 위쪽이다. 바닥이 평평하고 서포트가 필요 없는 방향으로 눕혀 설계한다.
-    벽은 1.2mm 이상, 끼워지는 부분은 0.2~0.4mm 여유를 둔다. 45도 넘게 뜬 부분이 불가피하면 supports=true.
+    벽은 1.2mm 이상, 끼워지는 부분은 0.2~0.4mm 여유를 둔다. supports 는 비워 둔다. 공중에 뜬 부분이 있으면 자동으로 켜지고
+    support_note 에 나오니 사용자에게 알린다. 양쪽이 받쳐진 30mm 넘는 긴 다리는 자동으로 켜지지 않으니 그때는 supports=true. 사용자가 서포트 없이 하라고 하면 false.
     최대 크기는 printer_status 의 max_size_mm 이고, 여러 색이면 가로가 65mm 줄어든다.
     몸통과 뚜껑처럼 따로 쓰는 물체는 각각 create_model 로 만들고 arrange_bed 로 한 베드에 모은다. 그래야 나중에 옮기기 쉽다.
     사용자에게는 돌려 볼 수 있는 3D 화면이 자동으로 뜬다.
@@ -637,7 +684,7 @@ async def receive_file(file: AttachedFile) -> dict:
           annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
 async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_slot: Annotated[int, Field(ge=1, le=4)] | None = None,
                        scale: Annotated[float, Field(gt=0, le=1000)] = 1,
-                       rotate_x: float = 0, rotate_y: float = 0, rotate_z: float = 0, supports: bool = False,
+                       rotate_x: float = 0, rotate_y: float = 0, rotate_z: float = 0, supports: Supports = None,
                        layer_height: Annotated[float, Field(ge=0.08, le=0.28)] = 0.2,
                        infill_percent: Annotated[int, Field(ge=0, le=100)] = 15,
                        walls: Annotated[int, Field(ge=1, le=10)] = 2,
@@ -646,7 +693,7 @@ async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_s
     AMS 면 ams_slot 을, 외부 스풀이면 filament_source="external" 과 material 을 넣는다.
     파일 안의 색과 슬라이서 설정은 쓰지 않는다. 3MF 에 여러 물체가 있으면 놓인 위치 그대로 모두 출력된다.
     미리보기에서 떠 있거나 넘어질 자세면 rotate_x/y/z(도)로 넓고 평평한 면이 바닥에 오게 하고 다시 부른다.
-    45도 넘게 뜬 부분이 있으면 supports=true. scale 은 사용자가 크기를 바꾸라고 했거나 단위가 틀린 것이 확인됐을 때만 바꾼다(인치면 25.4).
+    supports 는 비워 두면 필요할 때 자동으로 켜지고 support_note 에 나온다. scale 은 사용자가 크기를 바꾸라고 했거나 단위가 틀린 것이 확인됐을 때만 바꾼다(인치면 25.4).
     크기, 시간, 무게, 색, warnings 를 알려주고 출력할지 묻는다."""
     info, preview = await run(partial(build_file, supports=supports, layer_height=layer_height, infill_percent=infill_percent, walls=walls,
                                       source=filament_source, material=material),
@@ -657,7 +704,7 @@ async def import_model(printer_name: PrinterName, name: str, file_id: str, ams_s
 @mcp.tool(title="Arrange objects on a bed", meta={"ui": {"resourceUri": MODEL_URI}},
           annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
 async def arrange_bed(printer_name: PrinterName, name: str, items: Annotated[list[BedItem], Field(min_length=1, max_length=20)],
-                      supports: bool | None = None, layer_height: Annotated[float, Field(ge=0.08, le=0.28)] | None = None,
+                      supports: Supports = None, layer_height: Annotated[float, Field(ge=0.08, le=0.28)] | None = None,
                       infill_percent: Annotated[int, Field(ge=0, le=100)] | None = None,
                       walls: Annotated[int, Field(ge=1, le=10)] | None = None,
                       filament_source: Source | None = None, material: Material = None, pause_before_layers: PauseLayers | None = None) -> list:
@@ -721,8 +768,17 @@ async def camera_photo(printer_name: PrinterName) -> list:
     사용자가 사진이나 출력 모습을 보고 싶어 할 때, 그리고 출력 직전에 베드가 비었는지 볼 때 쓴다.
     베드를 볼 때는 구석까지 살피고 last_print(앞 출력물)가 남아 있는지 본다. 베드 밖의 찌꺼기와 판의 얼룩은 물체가 아니다.
     조금이라도 확실하지 않으면 비었다고 하지 말고 사용자에게 묻는다. 결과의 bed_check 를 따른다."""
-    photo, summary = await run(take_photo, printer_name)
-    return [json.dumps(summary, ensure_ascii=False), Image(data=photo, format="jpeg")]
+    photo, summary, empty = await run(take_photo, printer_name)
+    return [json.dumps(summary, ensure_ascii=False), *(Image(data=p, format="jpeg") for p in (photo, empty) if p)]
+
+
+@mcp.tool(title="Save an empty bed photo", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
+async def save_empty_bed(printer_name: PrinterName, user_says_empty: bool) -> list:
+    """지금 베드를 "빈 베드" 기준 사진으로 이 PC 에 저장한다. 다음부터 camera_photo 가 함께 보여줘 더 정확히 비교할 수 있다. 프린터마다 한 장이고 새로 저장하면 바뀐다.
+    사용자가 베드가 비었다고 직접 말했을 때만 user_says_empty=true 로 부른다. AI 가 사진만 보고 저장하지 않는다.
+    돌려받은 사진에 물체가 보이면 사용자에게 알리고, 치운 뒤 다시 저장하자고 한다."""
+    photo = await run(save_bed, printer_name, user_says_empty)
+    return [json.dumps({"saved": True}), Image(data=photo, format="jpeg")]
 
 
 @mcp.tool(title="Start printing", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))

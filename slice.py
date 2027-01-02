@@ -38,6 +38,10 @@ def run_studio(source, package, out, options):
         raise RuntimeError(FULL if "fully inside" in status["error_string"] else status["error_string"])
 
 
+SUPPORTS = {"enable_support": "1", "support_type": "tree(auto)"}
+NEEDED_ONLY = {**SUPPORTS, "support_critical_regions_only": "1"}  # 공중에 뜬 곳만. 짧은 다리, 가로 구멍, 덮이는 자석 구멍에는 생기지 않는다
+
+
 def process_changes(layer_height=0.2, infill_percent=15, walls=2, supports=False):
     """기본 공정 설정에서 바꿀 값. 범위는 0.4mm 노즐 기준이다."""
     if not 0.08 <= layer_height <= 0.28 or not 0 <= infill_percent <= 100 or not 1 <= walls <= 10:
@@ -45,9 +49,7 @@ def process_changes(layer_height=0.2, infill_percent=15, walls=2, supports=False
     changes = {"layer_height": f"{layer_height:g}", "sparse_infill_density": f"{infill_percent}%", "wall_loops": str(walls)}
     if infill_percent == 100:  # 격자 무늬는 100% 를 지원하지 않는다
         changes["sparse_infill_pattern"] = "zig-zag"
-    if supports:
-        changes.update(enable_support="1", support_type="tree(auto)")
-    return changes
+    return {**changes, **(SUPPORTS if supports else {})}
 
 
 def slice_model(stl, machine, out, changes=None, colors=(), material="PLA"):
@@ -131,6 +133,13 @@ def rewrite(package, changed):
 def layer_tops(gcode):
     """층마다 윗면의 높이(mm). 첫 값이 1층이다."""
     return [float(z) for z in re.findall(rb"^; Z_HEIGHT: ([\d.]+)", gcode, re.M)]
+
+
+def support_top(gcode):
+    """서포트가 생긴 가장 높은 층의 높이(mm). 서포트가 없으면 None."""
+    layers = gcode[gcode.index(b"; EXECUTABLE_BLOCK_START"):].split(b"\n; CHANGE_LAYER\n")[1:]
+    tops = [float(re.search(rb"; Z_HEIGHT: ([\d.]+)", layer)[1]) for layer in layers if b"\n; FEATURE: Support" in layer]
+    return max(tops, default=None)
 
 
 def add_pauses(package, layers):

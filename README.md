@@ -17,6 +17,7 @@ Describe an object in **Claude** or **ChatGPT**, check it in 3D inside the chat,
 - **Rearrange beds (plates) by asking**: move an object to a new bed, combine models on one bed, or make several copies. Beds are printed one at a time.
 - **Live camera, photos, status, pause, resume and stop** from the chat.
 - **Pauses before a layer you choose**, so you can drop in a magnet or a nut and carry on.
+- **Looks at the bed with the camera** before printing, and **adds supports by itself** where a model hangs in the air.
 - **Help in the chat**: ask the AI how to set something up.
 - Screens in English, Korean and Japanese.
 

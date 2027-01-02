@@ -623,6 +623,52 @@ class McpTest(unittest.TestCase):
         self.assertFalse(start(tall).is_error)
         self.assertEqual(self.fakes["start_print"].call_count, 2)
 
+    def test_empty_bed_photo(self):
+        """저장한 빈 베드 사진은 출력 중이 아닐 때만 함께 나오고, 사용자가 말하지 않으면 저장하지 않는다."""
+        now, clean = b"\xff\xd8now\xff\xd9", b"\xff\xd8clean\xff\xd9"
+        file = mcp_server.empty_bed_file(MACHINES["P1S"])
+        self.addCleanup(file.unlink, missing_ok=True)
+
+        def with_photo(photo, tool, state="IDLE", **args):
+            with mock.patch.object(mcp_server.cameras["P1S"], "snapshot", return_value=(photo, {**READY, "gcode_state": state})):
+                return self.call(tool, printer_name="P1S", **args)
+        self.assertEqual(len(with_photo(now, "camera_photo").content), 2)
+        self.assertTrue(with_photo(clean, "save_empty_bed", user_says_empty=False).is_error)
+        self.assertIn("출력 중", with_photo(clean, "save_empty_bed", "RUNNING", user_says_empty=True).content[0].text)
+        self.assertFalse(file.exists())
+        self.assertFalse(with_photo(clean, "save_empty_bed", user_says_empty=True).is_error)
+        both = with_photo(now, "camera_photo").content
+        self.assertEqual([base64.b64decode(c.data) for c in both[1:]], [now, clean])
+        self.assertIn("두 번째 사진", json.loads(both[0].text)["empty_bed_photo"])
+        self.assertEqual(len(with_photo(now, "camera_photo", "RUNNING").content), 2)
+        with mock.patch.object(mcp_server.cameras["A2L"], "snapshot", return_value=(now, READY)):
+            self.assertEqual(len(self.call("camera_photo", printer_name="A2L").content), 2)
+
+    def test_automatic_supports(self):
+        """공중에 뜬 곳에만 서포트가 생기고, 끄라고 하면 끄고 경고한다."""
+        table = "translate([20,20,0]) cube([10,10,15]); translate([0,0,15]) cube([50,50,3]);"
+        for name in ("A2L", "P1S"):
+            info = self.info(self.make((1, table), printer_name=name))
+            self.assertEqual((info["supports"], info["support_mode"], info["warnings"]), (True, "auto", []))
+            self.assertIn("자동으로 켰다", info["support_note"])
+            self.assertIn("; FEATURE: Support", self.gcode(info))
+        off = self.info(self.make((1, table), supports=False))
+        self.assertEqual((off["supports"], off["support_mode"]), (False, "off"))
+        self.assertIn("서포트를 껐습니다", off["warnings"][0])
+        self.assertNotIn("; FEATURE: Support", self.gcode(off))
+        self.assertIn("서포트를 껐습니다", self.info(self.bed((off["model_id"],)))["warnings"][0])  # 끈 것도 원본을 따른다
+
+    def test_no_needless_supports(self):
+        """다리, 가로 구멍, 자석 구멍에는 생기지 않고, 이때 결과는 서포트를 끈 것과 같다."""
+        for code in ("difference(){cube([20,20,8]); translate([10,10,2]) cylinder(h=3,d=8.2);}",
+                     "cube([5,10,10]); translate([20,0,0]) cube([5,10,10]); translate([0,0,10]) cube([25,10,3]);",
+                     "difference(){cube([20,20,20]); translate([10,-1,10]) rotate([-90,0,0]) cylinder(h=22,d=8,$fn=60);}"):
+            auto, off = self.info(self.make((1, code))), self.info(self.make((1, code), supports=False))
+            self.assertEqual((auto["supports"], "support_note" in auto, off["warnings"]), (False, False, []))
+        plain = self.info(self.make((1, "translate([0,0,12]) cube(10); cube([20,20,5]);")))
+        self.assertTrue(plain["supports"])  # 떨어져 떠 있는 조각
+        self.assertIn("서포트 없이는 출력할 수 없습니다", self.make((1, "translate([0,0,12]) cube(10); cube([20,20,5]);"), supports=False).content[0].text)
+
     def gcode(self, info):
         with zipfile.ZipFile(mcp_server.MODELS / info["model_id"] / "model.gcode.3mf") as z:
             data = z.read("Metadata/plate_1.gcode")
