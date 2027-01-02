@@ -44,6 +44,10 @@ PORT = 8766
 PrinterName = Annotated[str, Field(description="printer_status 에 나온 프린터 이름")]
 work_lock = threading.Lock()   # 슬라이서는 한 번에 하나
 print_lock = threading.Lock()
+bed_photos = {}                # 프린터 이름: AI 가 멈춰 있는 베드의 사진을 받은 시각
+PHOTO_SECONDS = 300            # 이보다 오래된 사진으로는 베드가 비었다고 하지 않는다
+LOW_CAMERAS = ("A2L", "A1", "A1 mini")  # 베드를 옆에서 비스듬히 봐서 얇은 물체가 안 보인다
+VISIBLE_MM = 5
 
 LIVE_URI = "ui://printer/live-2.html"  # 화면을 고치면 번호를 올린다 (대화 앱이 이전 화면을 기억할 수 있다)
 MODEL_URI = "ui://printer/model-3.html"
@@ -160,16 +164,22 @@ mcp = MCPServer("Chat2Print", extensions=[apps], auth_server_provider=login, aut
    외부 스풀과 TPU 는 새 기능이라 실제 출력으로 확인하지 못했다. 첫 출력 전에 그렇게 알리고 작은 물건으로 곁에서 지켜보라고 한다.
 2. create_model 로 만든다. 여러 색이면 색마다 part 를 나눈다(최대 4색).
    tested_model 이 false 인 프린터는 아직 실제로 시험하지 않은 기종이다. 첫 출력 전에 그렇게 알리고, 작은 물건으로 시작해 곁에서 지켜보라고 한다.
-3. 미리보기, 크기, 시간, 무게를 보여주고 출력할지, 베드가 비었는지 묻는다.
+3. 미리보기, 크기, 시간, 무게를 보여주고 "출력할까요?" 하나만 묻는다. 베드가 비었는지는 묻지 않고 4번처럼 사진으로 본다.
+   사용자가 처음부터 "바로 출력해줘" 처럼 출력까지 시켰으면 그 말이 승인이다. 경고(warnings)가 없고 부탁한 대로 만들어졌으면 다시 묻지 말고 4번으로 간다.
+   이미 들은 답과 같은 것을 두 번 묻지 않는다.
    사용자가 3D 파일(STL, 3MF, OBJ)을 갖고 있으면 OpenSCAD 로 다시 그리지 말고 원본을 쓴다:
    ChatGPT 에서 첨부했으면 receive_file, 그 밖에는 get_upload_link 로 링크를 준 다음 import_model.
    한 베드(플레이트)가 모델 하나(model_id)다. 물체를 새 베드로 빼기, 다른 베드에 추가하기, 베드에서 빼기, 개수 늘리기는 모두
    arrange_bed 로 원하는 구성의 베드를 새로 만드는 것이다. 바뀐 베드마다 한 번씩 부르고, 베드 1, 베드 2 처럼 번호를 붙여 구성을 보여준다.
    베드를 지워 달라면 번호 목록에서 빼면 된다. 지난 대화의 모델은 list_models 로 찾는다.
-4. 사용자가 승인하고 베드가 비었다고 답하면 start_print. 승인 없이 출력을 시작하지 않는다.
+4. 출력을 승인받으면 camera_photo 로 베드를 직접 본다. 승인 없이 출력을 시작하지 않는다.
+   비어 있으면 묻지 말고 start_print(bed_is_clear=true, bed_checked_by_photo=true) 로 시작하고 "베드가 빈 것을 보고 시작했어요" 라고 알린다.
+   물체가 보이면 시작하지 말고 무엇이 어디에 있는지 말하고 치워 달라고 한다. 치웠다고 하면 사진으로 다시 본다.
+   어둡거나 가려서 알기 어렵거나, 사진이 안 되거나, bed_check 에서 물어보라고 하면 그때만 사용자에게 묻는다.
+   사용자가 이미 베드가 비었다고 말했으면 사진 없이 시작해도 된다.
    외부 스풀이면 필라멘트를 노즐까지 넣어 두었는지도 묻는다. 방법은 help 에 있다.
    여러 개를 출력하다 일부만 실패했으면 전체를 중지하지 말고 cancel_objects 로 그 물체만 취소하자고 한다.
-   한 프린터는 한 번에 베드 하나만 출력한다. 다음 베드는 앞 출력이 끝나고 출력물을 치웠다는 답을 들은 뒤에 다시 승인받아 시작한다.
+   한 프린터는 한 번에 베드 하나만 출력한다. 다음 베드는 앞 출력이 끝난 뒤 다시 승인받고, 베드가 빈 것을 확인하고 시작한다.
 AMS 점검은 printer_status, 필라멘트 넣기와 빼기는 load_filament 와 unload_filament 로 한다. 넣기와 빼기는 P1S 에서 실제로 확인했고
 다른 기종에서는 아직이다. 다른 기종에서 처음 쓸 때 그렇게 알리고 곁에서 지켜보라고 한다. 시작이 확인되지 않으면 되풀이하지 말고 프린터 화면을 보라고 한다.
 설정하는 곳, 사용법, 할 수 있는 일, 연결 문제를 물으면 추측하지 말고 help 를 읽고 답한다.""")
@@ -472,10 +482,36 @@ def move_filament(machine, slot, confirmed):
     return result
 
 
-def launch(model_id, bed_is_clear, external_loaded=False):
+def take_photo(name):
+    photo, status = cameras[name].snapshot()
+    machine = pick(name)
+    bed_photos.pop(machine.name, None)
+    summary = summarize_status(status)
+    if status.get("gcode_state") not in ("RUNNING", "PAUSE", "PREPARE", "SLICING"):
+        bed_photos[machine.name] = time.monotonic()
+        problem = photo_problem(machine, status)
+        summary["bed_check"] = problem or "베드 전체를 살펴본다. 비어 보이면 묻지 말고 bed_checked_by_photo=true 로 출력해도 된다."
+        if last := job_info(status):
+            summary["last_print"] = {key: last.get(key) for key in ("name", "size_mm", "colors")}
+    return photo, summary
+
+
+def photo_problem(machine, status):
+    """사진만으로 빈 베드를 판단할 수 없는 이유. 판단해도 되면 None."""
+    if time.monotonic() - bed_photos.get(machine.name, float("-inf")) > PHOTO_SECONDS:
+        return "최근에 찍은 베드 사진이 없습니다. camera_photo 로 다시 찍어 보고 판단하세요."
+    if machine.kind in LOW_CAMERAS:
+        last = job_info(status) if status.get("gcode_state") == "FINISH" else None
+        heights = [o["size_mm"][2] for o in (last or {}).get("objects") or [last] if o]
+        if not heights or min(heights) < VISIBLE_MM:
+            return "이 프린터의 카메라는 베드를 옆에서 봐서 얇은 물체가 안 보일 수 있습니다. 이번에는 사용자에게 베드가 비었는지 물어보세요."
+    return None
+
+
+def launch(model_id, bed_is_clear, external_loaded=False, by_photo=False):
     folder = model_folder(model_id)
     if not bed_is_clear:
-        raise ValueError("사용자에게 베드가 비어 있는지 먼저 확인하세요.")
+        raise ValueError("베드가 비어 있는지 먼저 확인하세요. camera_photo 로 보고, 알기 어려우면 사용자에게 물어보세요.")
     info = json.loads((folder / "info.json").read_text(encoding="utf-8"))
     if "ams_slots" not in info:
         raise ValueError("예전 버전에서 만든 모델입니다. create_model 로 다시 만드세요.")
@@ -485,10 +521,13 @@ def launch(model_id, bed_is_clear, external_loaded=False):
     package, name = folder / "model.gcode.3mf", f"ai_{model_id}.gcode.3mf"
     with print_lock:
         status, slots = printer.read_status(machine), info["ams_slots"]
+        if by_photo and (problem := photo_problem(machine, status)):
+            raise ValueError(problem)
         printer.print_command(machine, package, name, slots, status)  # 업로드 전에 거부
         if not external and [spools(status)[slot][1] for slot in slots] != info["colors"]:
             raise ValueError("모델을 만든 뒤 AMS 스풀이 바뀌었습니다. printer_status 를 다시 보고 새로 만드세요.")
         printer.upload(machine, package, name)
+        bed_photos.pop(machine.name, None)  # 사진 한 장으로 두 번 출력하지 않는다
         state = printer.start_print(machine, package, name, slots)
     return {"state": state, **{k: v for k, v in info.items() if k not in ("offset", "skip_ids")}}
 
@@ -649,31 +688,35 @@ async def printer_status() -> dict:
 async def load_filament(printer_name: PrinterName, ams_slot: Annotated[int, Field(ge=1, le=4)], user_confirmed: bool) -> dict:
     """AMS 슬롯의 필라멘트를 노즐까지 넣는다(로드). 다른 AMS 필라멘트가 들어 있으면 빼고 넣는다. 출력 중에는 안 된다.
     출력할 때는 프린터가 알아서 넣으므로 점검하거나 막힘을 확인할 때만 쓴다. 외부 스풀은 사람이 직접 넣어야 해서 안 된다.
-    노즐이 뜨거워지므로 사용자가 프린터와 슬롯을 확인한 경우에만 user_confirmed=true 로 한다."""
+    사용자가 프린터와 슬롯을 말하며 시켰으면 그것이 확인이니 다시 묻지 말고 user_confirmed=true 로 한다. 빠진 것이 있을 때만 묻는다."""
     return await run(move_filament, await run(pick, printer_name), ams_slot, user_confirmed)
 
 
 @mcp.tool(title="Unload filament", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
 async def unload_filament(printer_name: PrinterName, user_confirmed: bool) -> dict:
     """노즐에 들어 있는 필라멘트를 뺀다(언로드). AMS 필라멘트는 AMS 로 되감긴다. 출력 중에는 안 된다. 외부 스풀로 바꾸기 전에 쓴다.
-    노즐이 뜨거워지므로 사용자가 프린터를 확인한 경우에만 user_confirmed=true 로 한다."""
+    사용자가 프린터를 말하며 시켰으면 그것이 확인이니 다시 묻지 말고 user_confirmed=true 로 한다. 어느 프린터인지 모를 때만 묻는다."""
     return await run(move_filament, await run(pick, printer_name), None, user_confirmed)
 
 
 @mcp.tool(title="Camera photo", annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
 async def camera_photo(printer_name: PrinterName) -> list:
     """프린터 내장 카메라로 지금 모습을 한 장 찍는다. 조명이 꺼져 있으면 찍는 동안만 켠다.
-    사용자가 사진이나 출력 모습을 보고 싶어 할 때 쓴다. 사진만 보고 베드가 비었다고 단정하지 말고 사용자에게 묻는다."""
-    photo, status = await run(lambda: cameras[printer_name].snapshot())
-    return [json.dumps(summarize_status(status), ensure_ascii=False), Image(data=photo, format="jpeg")]
+    사용자가 사진이나 출력 모습을 보고 싶어 할 때, 그리고 출력 직전에 베드가 비었는지 볼 때 쓴다.
+    베드를 볼 때는 구석까지 살피고 last_print(앞 출력물)가 남아 있는지 본다. 베드 밖의 찌꺼기와 판의 얼룩은 물체가 아니다.
+    조금이라도 확실하지 않으면 비었다고 하지 말고 사용자에게 묻는다. 결과의 bed_check 를 따른다."""
+    photo, summary = await run(take_photo, printer_name)
+    return [json.dumps(summary, ensure_ascii=False), Image(data=photo, format="jpeg")]
 
 
 @mcp.tool(title="Start printing", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))
-async def start_print(model_id: str, bed_is_clear: bool, external_spool_loaded: bool = False) -> dict:
+async def start_print(model_id: str, bed_is_clear: bool, external_spool_loaded: bool = False, bed_checked_by_photo: bool = False) -> dict:
     """create_model 로 만든 모델의 실제 출력을, 만들 때 고른 프린터와 AMS 슬롯(또는 외부 스풀)으로 시작한다. 되돌릴 수 없다.
-    사용자가 이 모델의 출력을 명시적으로 승인하고, 베드가 비었다고 직접 말한 경우에만 호출한다.
+    사용자가 이 모델의 출력을 승인한 경우에만 호출한다. 처음부터 바로 출력하라고 한 것도 승인이다.
+    bed_is_clear 는 사용자가 비었다고 말했거나, 방금 camera_photo 에서 베드가 빈 것을 직접 본 경우에만 true 다.
+    사진으로 판단했으면 반드시 bed_checked_by_photo=true 로 한다. 5분 안에 찍은 사진이어야 한다.
     filament_source 가 external 인 모델은 사용자가 그 재질을 외부 스풀에 걸고 노즐까지 넣었다고 직접 말한 경우에만 external_spool_loaded=true 로 한다."""
-    return await run(launch, model_id, bed_is_clear, external_spool_loaded)
+    return await run(launch, model_id, bed_is_clear, external_spool_loaded, bed_checked_by_photo)
 
 
 @mcp.tool(title="Cancel some objects", annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False))

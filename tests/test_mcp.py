@@ -587,6 +587,41 @@ class McpTest(unittest.TestCase):
         with mock.patch.object(camera, "snapshot", side_effect=ConnectionError("카메라 연결이 끊겼습니다")):
             self.assertIn("끊겼습니다", self.call("camera_photo", printer_name="P1S").content[0].text)
 
+    def test_bed_photo(self):
+        """사진으로 빈 베드를 확인하면 묻지 않고 출력하지만, 사진이 없거나 오래됐거나 얇은 물체를 못 볼 수 있으면 거부한다."""
+        mcp_server.bed_photos.clear()
+        self.addCleanup(mcp_server.bed_photos.clear)
+        tall, thin = (self.info(self.make((1, f"cube([20,20,{h}]);")))["model_id"] for h in (8, 2))
+        p1s = self.info(self.make((1, "cube([20,20,2]);"), printer_name="P1S"))["model_id"]
+
+        def photo(name, **status):
+            self.fakes["read_status"].return_value = now = {**READY, **status}
+            with mock.patch.object(mcp_server.cameras[name], "snapshot", return_value=(b"\xff\xd8x\xff\xd9", now)):
+                return json.loads(self.call("camera_photo", printer_name=name).content[0].text)
+
+        def start(model):
+            return self.call("start_print", model_id=model, bed_is_clear=True, bed_checked_by_photo=True)
+        self.assertIn("사진이 없습니다", start(p1s).content[0].text)
+        self.assertNotIn("bed_check", photo("P1S", gcode_state="RUNNING"))  # 출력 중에 찍은 사진은 쓰지 않는다
+        self.fakes["read_status"].return_value = READY
+        self.assertIn("사진이 없습니다", start(p1s).content[0].text)
+        self.assertIn("묻지 말고", photo("P1S")["bed_check"])
+        mcp_server.bed_photos["P1S"] -= mcp_server.PHOTO_SECONDS + 1
+        self.assertIn("사진이 없습니다", start(p1s).content[0].text)
+        photo("P1S")
+        self.assertIn("사진이 없습니다", start(tall).content[0].text)  # 다른 프린터의 사진
+        self.fakes["start_print"].assert_not_called()
+        self.assertFalse(start(p1s).is_error)
+        self.assertIn("사진이 없습니다", start(p1s).content[0].text)  # 사진 한 장으로 한 번만
+        for status in ({}, {"gcode_state": "FINISH", "subtask_name": f"ai_{thin}"}, {"gcode_state": "FAILED", "subtask_name": f"ai_{tall}"},
+                       {"gcode_state": "FINISH", "subtask_name": "other"}):
+            self.assertIn("물어보세요", photo("A2L", **status)["bed_check"])
+            self.assertIn("물어보세요", start(tall).content[0].text)
+        seen = photo("A2L", gcode_state="FINISH", subtask_name=f"ai_{tall}")
+        self.assertEqual((seen["last_print"]["size_mm"], "묻지 말고" in seen["bed_check"]), ([20, 20, 8], True))
+        self.assertFalse(start(tall).is_error)
+        self.assertEqual(self.fakes["start_print"].call_count, 2)
+
     def test_live_view(self):
         async def go():
             async with connect(self.url) as client:
